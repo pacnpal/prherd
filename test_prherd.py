@@ -1529,6 +1529,26 @@ class Test(unittest.TestCase):
                 subprocess.run(["git", "-C", d, "remote", "add", "origin", "git@github.com:acme/local.git"], check=True)
                 self.assertEqual(ca.resolve(d), "github.com/acme/local")
 
+    def test_requests_that_merge_are_sent_once(self):
+        # A rate limit on the merge itself: no waiting it out and sending it again, when the repo may have been
+        # removed or set inactive meanwhile. The next poll looks again first.
+        for mode in ("force", ""):
+            fake, sent = FakeGitHub(reactions=THUMBS), []
+            ca.HELD.clear()  # each mode on its own
+
+            def send(method, url, body=None, headers=None, fake=fake, sent=sent):
+                answer = fake(method, url, body, headers)
+                what = fake.calls[-1][0]
+                if what == "graphql enable auto" or what.startswith("PUT ") and what.endswith("/merge"):
+                    sent.append(what)
+                    return response(429, {"message": "slow down"}, {"retry-after": "1"})
+                return answer
+
+            with self.subTest(mode=mode), mock.patch.object(ca, "send", send), mock.patch.object(ca.time, "sleep"):
+                said = ca.merge(REPO, fake.pr(7), mode, live=lambda sent=sent: not sent)
+                self.assertEqual(len(sent), 1, sent)
+                self.assertEqual(said, "MERGE FAILED: rate limited by GitHub; not merging until the next poll")
+
     def test_no_auto_merge_once_the_repo_stops_being_watched(self):
         # Removed or set inactive while GitHub was asked for the merge state: nothing that merges is sent after.
         for mode, kw in (("", {}), ("", {"queue": True}), ("force", {"queue": True}),

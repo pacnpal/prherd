@@ -190,9 +190,11 @@ def error_text(status, url, raw):
     return "; ".join([text, *[d for d in details if d]])
 
 
-def call(host, method, url, body=None):
+def call(host, method, url, body=None, once=False):
     """One authenticated request to host's API, rate limits waited out: (parsed JSON or None, headers).
-    Raises Unauthorized without a working token, GitHubError for anything else that fails."""
+    Raises Unauthorized without a working token, GitHubError for anything else that fails.
+    once: a request that can merge, sent at most once. Anything that would send it again raises instead, and the
+    next poll looks again (labels, whether the repo is still watched, the merge state) before trying."""
     data, retried = None if body is None else json.dumps(body).encode(), False
     for attempt in range(3):
         held(host)
@@ -207,9 +209,13 @@ def call(host, method, url, body=None):
         status, head, raw = send(method, url, data, headers)
         if status == 401:
             if refresh(host, token):
+                if once:
+                    raise GitHubError("GitHub's sign-in was renewed; not merging until the next poll")
                 continue  # an expiring token, renewed
             stuck = rejected(host, token)
             if not retried and token != active_token(host) and credentials(host):
+                if once:
+                    raise GitHubError("signed in again meanwhile; not merging until the next poll")
                 retried = True  # signed in again while this was on its way: ask once more, with the new one
                 continue
             raise Unauthorized(f"GitHub rejected the sign-in for {host}; sign in again"
@@ -219,6 +225,8 @@ def call(host, method, url, body=None):
             if wait > RATE_WAIT or attempt == 2:
                 HELD[host] = time.time() + max(wait, RATE_WAIT)
                 held(host)
+            if once:
+                raise GitHubError("rate limited by GitHub; not merging until the next poll")
             time.sleep(wait)
             continue
         if status >= 400:
@@ -230,9 +238,9 @@ def call(host, method, url, body=None):
     raise GitHubError(f"rate limited by GitHub ({url})")  # not reached: the last attempt raises above
 
 
-def rest(host, method, path, body=None):
+def rest(host, method, path, body=None, once=False):
     """A REST call to a path under host's API, like repos/o/r/issues/7/labels. Returns the parsed body."""
-    return call(host, method, f"{endpoints(host)[0]}/{path}", body)[0]
+    return call(host, method, f"{endpoints(host)[0]}/{path}", body, once)[0]
 
 
 def pages(host, path):
@@ -251,9 +259,9 @@ def api(host, path):
     return [item for page in pages(host, path) for item in page]
 
 
-def graphql(host, query, **variables):
-    """A GraphQL query or mutation. Errors read as gh worded them: GraphQL: <message> (<path>)."""
-    data = call(host, "POST", endpoints(host)[1], {"query": query, "variables": variables})[0] or {}
+def graphql(host, query, once=False, **variables):
+    """A GraphQL query or mutation. Errors read as gh worded them: GraphQL: <message> (<path>). once: see call()."""
+    data = call(host, "POST", endpoints(host)[1], {"query": query, "variables": variables}, once)[0] or {}
     if errors := data.get("errors"):
         messages = [str(e.get("message", "error")) for e in errors]
         paths = [".".join(map(str, e.get("path") or [])) for e in errors]
@@ -840,7 +848,7 @@ def merge(repo, pr, mode, live=lambda: True):
         if not live():  # set inactive or removed while the merge state was asked for
             return stopped
         if state.get("isMergeQueueEnabled") and mode != "admin":  # only an admin merge skips a required queue
-            graphql(host, ENABLE_AUTO, id=state["id"], sha=pr["headRefOid"])
+            graphql(host, ENABLE_AUTO, once=True, id=state["id"], sha=pr["headRefOid"])
             return ("merge queued behind required checks" if not mode else
                     f"not merged — will be added to the merge queue for {state['baseRefName']} when ready")
         status = state.get("mergeStateStatus")
@@ -848,7 +856,7 @@ def merge(repo, pr, mode, live=lambda: True):
             if status in ("CLEAN", "HAS_HOOKS", "UNSTABLE"):  # nothing to wait for: gh merged these at once
                 return merged(repo, pr, "checks already passed", live)
             try:
-                graphql(host, ENABLE_AUTO, id=state["id"], sha=pr["headRefOid"])
+                graphql(host, ENABLE_AUTO, once=True, id=state["id"], sha=pr["headRefOid"])
                 return "merge queued behind required checks"
             except GitHubError as e:
                 # Repos without auto-merge allowed refuse it. Only that falls back to merging now, so a conflict
@@ -872,7 +880,7 @@ def merged(repo, pr, why, live):
         return "no longer watched; not merging"
     try:
         r = rest(host, "PUT", f"repos/{nwo}/pulls/{pr['number']}/merge",
-                 {"merge_method": "squash", "sha": pr["headRefOid"]}) or {}
+                 {"merge_method": "squash", "sha": pr["headRefOid"]}, once=True) or {}
     except (RuntimeError, ValueError) as e:
         return f"MERGE FAILED: {e}"
     # GitHub says merged: true once it has; anything else is not proof of a merge.
