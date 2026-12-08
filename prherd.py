@@ -2875,7 +2875,7 @@ class App:
         self.signing = None  # the sign-in window, while it's open
         self.signed_out = set()  # hosts with no working sign-in: their repos aren't polled until there's one
         self.accounts = {}  # host -> account() for it, or what went wrong asking, as Settings last heard
-        self.adding = {}  # host -> repos asked for there that need a sign-in first: added once there is one
+        self.awaiting_signin = {}  # host -> repos asked for there that need a sign-in first: added once there is one
         SIGNED_OUT.append(lambda host: self.events.put(("signed out", host)))  # from a worker, on a 401
         self.prefs = None  # the settings window, while it's open
         self.followers = []  # see tell()
@@ -3723,7 +3723,7 @@ class App:
 
     def signed_in(self, host, who):
         self.signed_out.discard(host)
-        for target in self.adding.pop(host, []):
+        for target in self.awaiting_signin.pop(host, []):
             self.bg(self.add_repo, target)
         self.accounts[host] = who
         if host == default_host():
@@ -3971,7 +3971,7 @@ class App:
                 self.signed_in(*rest)
             elif kind == "sign in to add":
                 host, target = rest
-                self.adding.setdefault(host, []).append(target)
+                self.awaiting_signin.setdefault(host, []).append(target)
                 if not self.signing:
                     self.sign_in(host, paste=host != "github.com")
             elif kind == "sign out failed":

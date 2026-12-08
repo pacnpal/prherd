@@ -2519,7 +2519,10 @@ class Test(unittest.TestCase):
             window.cancel_button.invoke()
             self.assertTrue(window.stop.is_set())
             self.assertIsNone(app.signing)
-            # A repo on a host there's no sign-in for yet: adding it asks to sign in there, then adds it.
+            # A repo on a host there's no sign-in for yet: adding it asks to sign in there, then adds it. From the
+            # sidebar's + too, whose open-or-closed flag is its own.
+            app.toggle_add()
+            app.toggle_add()
             app.new_repo.set("new.example/acme/tools")
             app.add()
             self.until(root, lambda: app.signing and app.signing.host == "new.example", "asked to sign in to the new host")
@@ -2527,6 +2530,8 @@ class Test(unittest.TestCase):
             app.signing.token.set("ghp_new")
             app.signing.go_button.invoke()
             self.until(root, lambda: "new.example/acme/tools" in app.repos, "added it once signed in")
+            app.events.put(("log", "still listening"))  # the window still handles what workers send
+            self.logged(root, "still listening")
 
         self.window(fake, check)
 
