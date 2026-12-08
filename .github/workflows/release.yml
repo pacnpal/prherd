@@ -11,9 +11,14 @@ name: Release
 #
 # Builds:
 #   macOS    arm64 (Apple silicon) and x64 (Intel): signed, notarized .dmg
-#   Windows  x64, arm64 and x86 (32-bit): .zip, not code-signed (docs/releasing.md)
+#   Windows  x64, arm64 and x86 (32-bit): -setup.exe installer and .zip, not code-signed
+#            (docs/releasing.md)
 #   Linux    x64 and arm64: .tar.gz, .deb, .rpm, .pkg.tar.zst (Arch) and .AppImage, built on
-#            Debian 11's glibc so they run on Debian 11+, Ubuntu 20.04+ and RHEL 9+
+#            Debian 11's glibc so they run on Debian 11+, Ubuntu 20.04+ and RHEL 9+, plus
+#            install.sh, which picks the right one
+#
+# A release that isn't a prerelease then updates prherd's winget package, if the WINGET_TOKEN
+# secret is set (docs/releasing.md).
 #
 # Secrets (see docs/releasing.md): MACOS_CERTIFICATE_P12, MACOS_CERTIFICATE_PASSWORD,
 # MACOS_SIGNING_IDENTITY, APPLE_API_KEY, APPLE_API_KEY_ID, APPLE_API_ISSUER_ID,
@@ -106,6 +111,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       RELEASE: ${{ needs.version.outputs.release }}
       NAME: ${{ matrix.name }}
+      ARCH: ${{ matrix.arch }}
       ALLOW_UNSIGNED: ${{ vars.ALLOW_UNSIGNED_RELEASES }}
     defaults:
       run:
@@ -202,14 +208,36 @@ jobs:
         if: always() && runner.os == 'macOS'
         run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
 
-      # ---- Windows: zip. Not code-signed, by choice: see docs/releasing.md ---------
+      # ---- Windows: installer and zip. Not code-signed, by choice: see docs/releasing.md
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe
+          INNO_SHA256: 8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0
         run: |-
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force out | Out-Null
           Compress-Archive -Path 'dist\prherd' -DestinationPath "out\prherd-$($env:VERSION)-$($env:NAME).zip"
+
+          # Inno Setup 7.1.1, pinned by hash. The x64 edition builds every architecture's
+          # installer and runs under emulation on the ARM runner.
+          $inno = "$env:RUNNER_TEMP\inno"
+          Invoke-WebRequest $env:INNO_URL -OutFile "$env:RUNNER_TEMP\innosetup.exe"
+          if ((Get-FileHash "$env:RUNNER_TEMP\innosetup.exe" -Algorithm SHA256).Hash -ne $env:INNO_SHA256) { throw 'Inno Setup download does not match its pinned hash' }
+          Start-Process "$env:RUNNER_TEMP\innosetup.exe" -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=$inno"
+          & "$inno\ISCC.exe" /Q "/DVersion=$env:VERSION" "/DArch=$env:ARCH" packaging\windows.iss
+          if ($LASTEXITCODE) { throw "ISCC failed ($LASTEXITCODE)" }
+
+          # Install it and uninstall it again, the way winget runs it, to check it does both.
+          $setup = (Resolve-Path "out\prherd-$($env:VERSION)-$($env:NAME)-setup.exe").Path
+          $dir = "$env:RUNNER_TEMP\prherd-installed"
+          Start-Process $setup -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=$dir"
+          if (-not (Test-Path "$dir\prherd.exe")) { throw 'the installer did not install prherd.exe' }
+          Start-Process "$dir\unins000.exe" -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          Start-Sleep -Seconds 5  # the uninstaller finishes from a copy of itself
+          if (Test-Path "$dir\prherd.exe") { throw 'the uninstaller left prherd.exe behind' }
+          Get-ChildItem out
 
       # ---- Linux: built on Debian 11's glibc, then packaged every common way ------
       - name: Build (Linux)
@@ -257,6 +285,10 @@ jobs:
           path: out
           merge-multiple: true
 
+      - name: Linux install script
+        # The copy on a release installs that release: curl ... /releases/latest/download/install.sh | sh
+        run: sed "s/@VERSION@/$VERSION/" packaging/install.sh > out/install.sh
+
       - name: Checksums
         run: cd out && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt
 
@@ -289,13 +321,15 @@ jobs:
           | --- | --- |
           | macOS, Apple silicon (M1 and later) | $(f macos-arm64.dmg) |
           | macOS, Intel | $(f macos-x64.dmg) |
-          | Windows, x64 (most PCs, with an Intel or AMD processor) | $(f windows-x64.zip) |
-          | Windows, ARM (PCs with a Snapdragon processor) | $(f windows-arm64.zip) |
-          | Windows, 32-bit (32-bit Windows 10 only) | $(f windows-x86.zip) |
+          | Windows, x64 (most PCs, with an Intel or AMD processor) | $(f windows-x64-setup.exe), or $(l .zip windows-x64.zip) |
+          | Windows, ARM (PCs with a Snapdragon processor) | $(f windows-arm64-setup.exe), or $(l .zip windows-arm64.zip) |
+          | Windows, 32-bit (32-bit Windows 10 only) | $(f windows-x86-setup.exe), or $(l .zip windows-x86.zip) |
           | Debian, Ubuntu, Mint, Pop!_OS | $(f linux-x64.deb), or $(l ARM linux-arm64.deb) |
           | Fedora, RHEL, Rocky, Alma, openSUSE | $(f linux-x64.rpm), or $(l ARM linux-arm64.rpm) |
           | Arch, Manjaro, EndeavourOS | $(f linux-x64.pkg.tar.zst), or $(l ARM linux-arm64.pkg.tar.zst) |
           | Any other Linux | $(f linux-x64.AppImage) or $(l .tar.gz linux-x64.tar.gz). ARM: $(l AppImage linux-arm64.AppImage) or $(l .tar.gz linux-arm64.tar.gz) |
+
+          On Linux, this installs the right package for your system: \`curl -fsSL $url/install.sh | sh\`
 
           Not sure which one? On a Mac, Apple menu > About This Mac lists a **Chip** for Apple silicon
           and a **Processor** for Intel. On Windows, Settings > System > About shows the **System type**:
@@ -321,3 +355,32 @@ jobs:
           args=(--title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --target "$GITHUB_SHA")
           [ "$PRERELEASE" = true ] && args+=(--prerelease)
           gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" "${args[@]}"
+
+  winget:
+    name: Update the winget package
+    needs: [version, release]
+    if: needs.version.outputs.release == 'true' && needs.version.outputs.prerelease == 'false'
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+      # A classic token with public_repo, from the account that forks microsoft/winget-pkgs.
+      # wingetcreate reads it from this variable, which keeps it out of the command line and logs.
+      WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+    steps:
+      - name: Submit the new version to winget-pkgs
+        shell: pwsh
+        run: |-
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:WINGET_CREATE_GITHUB_TOKEN) {
+            "::notice::WINGET_TOKEN isn't set, so winget wasn't updated (docs/releasing.md)"; exit 0
+          }
+          Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
+          $sig = Get-AuthenticodeSignature wingetcreate.exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw 'wingetcreate.exe is not signed by Microsoft' }
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/download/$env:TAG"
+          .\wingetcreate.exe update pacnpal.prherd --version $env:VERSION --submit --no-open `
+            --urls "$url/prherd-$env:VERSION-windows-x64-setup.exe|x64" `
+                   "$url/prherd-$env:VERSION-windows-arm64-setup.exe|arm64" `
+                   "$url/prherd-$env:VERSION-windows-x86-setup.exe|x86"
+          if ($LASTEXITCODE) { throw "wingetcreate failed ($LASTEXITCODE)" }

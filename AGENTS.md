@@ -15,7 +15,8 @@ gh workflow run release.yml --repo pacnpal/prherd --ref main -f version=1.2.0
   the request doesn't name a version, look at the latest release
   (`gh release view --repo pacnpal/prherd --json tagName`) and ask which one to use.
 - The workflow tags `v<version>` on the commit it runs on, builds macOS (arm64, x64),
-  Windows (x64, arm64, x86) and Linux (x64, arm64; tar.gz, deb, rpm, pacman, AppImage),
+  Windows (x64, arm64, x86; installer and zip) and Linux (x64, arm64; tar.gz, deb, rpm, pacman,
+  AppImage, plus install.sh),
   signs and notarizes the macOS apps, writes the notes and publishes the release. It
   refuses a tag that already exists. It never runs on its own: not on a push, a tag or a
   merge.
