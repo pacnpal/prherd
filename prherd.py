@@ -193,7 +193,7 @@ def error_text(status, url, raw):
 def call(host, method, url, body=None):
     """One authenticated request to host's API, rate limits waited out: (parsed JSON or None, headers).
     Raises Unauthorized without a working token, GitHubError for anything else that fails."""
-    data = None if body is None else json.dumps(body).encode()
+    data, retried = None if body is None else json.dumps(body).encode(), False
     for attempt in range(3):
         held(host)
         token = credentials(host)
@@ -209,6 +209,9 @@ def call(host, method, url, body=None):
             if refresh(host, token):
                 continue  # an expiring token, renewed
             stuck = rejected(host, token)
+            if not retried and token != active_token(host) and credentials(host):
+                retried = True  # signed in again while this was on its way: ask once more, with the new one
+                continue
             raise Unauthorized(f"GitHub rejected the sign-in for {host}; sign in again"
                                + (f" (and couldn't remove the saved sign-in from {stuck})" if stuck else ""), host)
         wait = rate_limited(status, head, raw)
@@ -435,17 +438,23 @@ def refresh(host, token):
         return True
 
 
+def active_token(host):
+    """The token host's requests go out with now, without renewing it: the environment's, else the saved one."""
+    return env_token(host)[1] or (signin(host) or {}).get("token")
+
+
 def rejected(host, token):
-    """GitHub answered 401 to token: stop sending it there, forget it if it's the saved one, and say host is signed
-    out. Once per token, so a run of failing requests says so once. Returns where the saved one couldn't be
-    removed from, or "" if there's nothing left behind."""
+    """GitHub answered 401 to token: stop sending it there. If it's still host's token, forget it if it's the saved
+    one and say host is signed out; one already replaced by a new sign-in changes nothing else. Once per token, so a
+    run of failing requests says so once. Returns where the saved one couldn't be removed from, or ""."""
     with SIGNIN_LOCK:
         if not token or (host, token) in REJECTED:
             return ""
         REJECTED.add((host, token))
+        if token != active_token(host):
+            return ""
         REFUSED.add(host)
-        saved = signin(host)
-        stuck = delete_signin(host) if saved and saved["token"] == token else ""
+        stuck = delete_signin(host) if not env_token(host)[1] else ""
     for told in list(SIGNED_OUT):
         told(host)
     return stuck
@@ -678,11 +687,11 @@ def write_token_file(saved):
 
 
 def load_signin(host):
-    """host's saved sign-in from the keychain, or the file where there isn't one. None if there's neither."""
-    secret = keychain("read", host)
-    where = WHERE
+    """host's saved sign-in from the file, else the keychain. None if there's neither. The file's is the newer: a
+    save goes there only when the keychain refused it, and one the keychain takes removes it from the file."""
+    secret, where = token_file().get(host), TOKENS
     if not secret:
-        secret, where = token_file().get(host), TOKENS
+        secret, where = keychain("read", host), WHERE
     try:
         saved = json.loads(base64.b64decode(secret)) if isinstance(secret, str) and secret else None
     except ValueError:
@@ -713,9 +722,8 @@ def delete_signin(host):
     """Forget host's saved sign-in. Returns where it couldn't be removed from, or "" once it's gone: until then it
     stays signed in here, since it would come back at the next start."""
     with SIGNIN_LOCK:
-        # One kept in the file was never in the keychain: a broken keyring doesn't hold that sign-out up.
-        filed = (SIGNINS.get(host) or {}).get("where") == TOKENS
-        stuck = [] if keychain("delete", host) or filed else [WHERE]
+        # Even one kept in the file can have an older one in the keychain behind it, which would come back.
+        stuck = [] if keychain("delete", host) else [WHERE]
         saved = token_file()
         if host in saved:
             del saved[host]

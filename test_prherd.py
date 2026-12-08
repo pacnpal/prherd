@@ -1548,6 +1548,42 @@ class Test(unittest.TestCase):
             self.assertEqual(ca.rest("two.example", "GET", "user"), ME)
             self.assertIsNone(ca.credentials("one.example"))
 
+    def test_a_401_for_a_token_already_replaced_signs_nothing_out(self):
+        # Signed out and in again while a request with the old token was on its way: its 401 is about that token.
+        os.environ["GH_TOKEN"] = ""
+        ca.save_signin("github.com", {"token": "old", "via": "browser"})
+        told, sent = [], []
+        ca.SIGNED_OUT.append(told.append)
+
+        def send(method, url, body=None, headers=None):
+            sent.append(headers["Authorization"])
+            if headers["Authorization"] == "Bearer old":
+                ca.save_signin("github.com", {"token": "new", "via": "browser"})
+                return response(401, {"message": "Bad credentials"})
+            return response(200, ME)
+
+        with mock.patch.object(ca, "send", send):
+            self.assertEqual(ca.rest("github.com", "GET", "user"), ME)
+        self.assertEqual((sent, told), (["Bearer old", "Bearer new"], []))
+        self.assertNotIn("github.com", ca.REFUSED)
+        self.assertEqual((ca.credentials("github.com"), ca.load_signin("github.com")["token"]), ("new", "new"))
+
+    def test_a_newer_sign_in_in_the_file_wins_over_an_older_keychain_one(self):
+        os.environ["GH_TOKEN"] = ""
+        ca.save_signin("github.com", {"token": "old", "via": "browser"})
+        refusing = lambda action, host, secret=None: None if action == "save" else self.fake_keychain(action, host, secret)
+        with mock.patch.object(ca, "keychain", refusing):  # locked by now: the new one goes in the file
+            ca.save_signin("github.com", {"token": "new", "via": "browser"})
+        self.assertIn("github.com", ca.token_file())
+        ca.SIGNINS.clear()  # the next start
+        self.assertEqual((ca.load_signin("github.com")["token"], ca.load_signin("github.com")["where"]), ("new", ca.TOKENS))
+        # The old one is still in the keychain behind it: a sign-out that can't remove it says so.
+        self.keychain_stuck = True
+        with self.assertRaisesRegex(ca.SignInFailed, f"^Couldn't remove the saved sign-in from {ca.WHERE},"):
+            ca.sign_out("github.com")
+        self.assertNotIn("github.com", ca.token_file())
+        self.keychain_stuck = False
+
     def test_sign_out_fails_closed_on_a_locked_keyring(self):
         # secret-tool clear exits 1 both for "nothing there" and for a locked keyring or no D-Bus session; only an
         # empty stderr means gone. A sign-in that may be in the keychain then stays; one kept in the file doesn't.
@@ -1561,8 +1597,10 @@ class Test(unittest.TestCase):
             self.assertEqual(ca.SIGNINS["github.com"]["token"], "kept")
             ca.write_token_file({"ghe.example": "secret"})
             ca.SIGNINS["ghe.example"] = {"token": "filed", "via": "pasted", "where": ca.TOKENS}
-            ca.sign_out("ghe.example")  # never in the keychain: removing it from the file is enough
-            self.assertEqual((ca.token_file(), ca.SIGNINS["ghe.example"]), ({}, None))
+            # Kept in the file, but an older one may sit in the keychain behind it: still stuck. The file's goes.
+            with self.assertRaisesRegex(ca.SignInFailed, "^Couldn't remove the saved sign-in from your keyring"):
+                ca.sign_out("ghe.example")
+            self.assertEqual((ca.token_file(), ca.SIGNINS["ghe.example"]["token"]), ({}, "filed"))
 
     def test_sign_out_keeps_a_sign_in_it_cant_remove(self):
         os.environ["GH_TOKEN"] = ""
