@@ -28,5 +28,7 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15'
+      - name: Install Xvfb
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
       - name: Run tests
-        run: python -m unittest -v test_prherd
+        run: xvfb-run -a python -m unittest -v test_prherd

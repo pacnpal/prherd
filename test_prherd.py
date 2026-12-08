@@ -428,6 +428,8 @@ class Test(unittest.TestCase):
             from tkinter import ttk
             tk.Tk().destroy()
         except Exception as e:  # no tkinter, or tk.TclError with no display
+            if os.environ.get("CI"):  # CI must run these, so a broken display fails instead of going green
+                self.fail(f"no window available: {e}")
             self.skipTest(f"no window available: {e}")
 
         def drive(root, *_):  # stands in for mainloop, and pumps it
