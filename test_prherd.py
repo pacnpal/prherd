@@ -12,6 +12,7 @@ from unittest import mock
 import prherd as ca
 
 SEND = ca.send  # the real one: setUp swaps in one that refuses to reach the network
+KEYCHAIN = ca.keychain  # and this, one that keeps sign-ins in a dict
 
 REPO = "github.com/octo/direct-repo"
 ROW = f"{REPO}#7"  # FakeGitHub's one PR, as a window row
@@ -62,6 +63,10 @@ class FakeGitHub:
     def __call__(self, method, url, body=None, headers=None):
         m = re.match(r"https?://([^/]+)/(?:api/v3/)?(.*)", url)
         host, path = m[1].removeprefix("api."), m[2].split("?")[0]
+        if path.startswith("login/"):  # GitHub's sign-in: a form, not JSON
+            payload = dict(ca.urllib.parse.parse_qsl(body.decode()))
+            self.calls.append((f"{method} {path}", payload))
+            return self.signin(path, payload)
         payload = json.loads(body) if body else None
         if path in ("graphql", "api/graphql"):
             what, payload = f"graphql {self.names[payload['query']]}", payload["variables"]
@@ -72,6 +77,16 @@ class FakeGitHub:
             return response(200, {"errors": [{"message": "boom"}]}) if what.startswith("graphql") else \
                 response(422, {"message": "boom"})
         return self.answer(host, what, payload or {})
+
+    approved = True  # whether the device flow's code has been entered and approved on GitHub
+
+    def signin(self, path, payload):
+        if path == "login/device/code":
+            return response(200, {"device_code": "dc", "user_code": "WDJB-MJHT", "interval": 0.01, "expires_in": 900,
+                                  "verification_uri": "https://github.com/login/device"})
+        if not self.approved:
+            return response(200, {"error": "authorization_pending"})
+        return response(200, {"access_token": "gho_signed_in", "token_type": "bearer", "scope": "repo,workflow"})
 
     def pr(self, number):
         pr = {"id": "PR_7", "number": 7, "title": "t", "headRefOid": HEAD, "mergeable": self.mergeable,
@@ -1502,6 +1517,151 @@ class Test(unittest.TestCase):
                 ca.graphql("github.com", "query{x}")
         self.assertEqual((str(e.exception), e.exception.messages), ("GraphQL: a (x.0); b", ["a", "b"]))
 
+    def device_flow(self, *answers, start=None):
+        """sign_in() against GitHub's device flow answering each check with the next of answers.
+        Returns (what it returned or the SignInFailed message, every request sent, the waits asked for)."""
+        start = start or {"device_code": "dc", "user_code": "WDJB-MJHT", "verification_uri": "https://github.com/login/device",
+                          "expires_in": 900, "interval": 5}
+        polls, sent, waits, shown = list(answers), [], [], []
+
+        def send(method, url, body=None, headers=None):
+            fields = dict(ca.urllib.parse.parse_qsl(body.decode())) if body and url.endswith(("code", "token")) else None
+            sent.append((url, fields))
+            if url.endswith("/login/device/code"):
+                return response(200, start)
+            if url.endswith("/login/oauth/access_token"):
+                return response(200, polls.pop(0))
+            return FakeGitHub()(method, url, body, headers)
+
+        os.environ["GH_TOKEN"] = ""
+        with mock.patch.object(ca, "send", send):
+            try:
+                result = ca.sign_in("github.com", lambda code, url: shown.append((code, url)),
+                                    lambda seconds: waits.append(seconds) or (seconds == "cancel"))
+            except ca.SignInFailed as e:
+                result = str(e)
+        return result, sent, waits, shown
+
+    def test_device_flow_signs_in(self):
+        who, sent, waits, shown = self.device_flow({"error": "authorization_pending"}, {"error": "slow_down", "interval": 10},
+                                                   {"access_token": "gho_x", "token_type": "bearer", "scope": "repo,workflow"})
+        self.assertEqual(who, {"login": "watcher", "via": "browser", "scopes": ["repo", "workflow"], "where": "your keyring"})
+        self.assertEqual(shown, [("WDJB-MJHT", "https://github.com/login/device")])
+        self.assertEqual(waits, [5, 5, 10])  # slow_down: GitHub's new interval from then on
+        self.assertEqual(sent[0], ("https://github.com/login/device/code", {"client_id": ca.CLIENT_ID, "scope": "repo workflow"}))
+        self.assertEqual(sent[1][1], {"client_id": ca.CLIENT_ID, "device_code": "dc",
+                                      "grant_type": "urn:ietf:params:oauth:grant-type:device_code"})
+        self.assertEqual(sent[-1][0], "https://api.github.com/user")  # checked before it's called signed in
+        self.assertEqual(ca.load_signin("github.com")["token"], "gho_x")
+        self.assertNotIn("gho_x", pathlib.Path(ca.TOKENS).read_text() if os.path.exists(ca.TOKENS) else "")
+
+    def test_device_flow_says_why_it_failed(self):
+        for answer, says in (({"error": "access_denied"}, "Sign-in was declined on GitHub."),
+                             ({"error": "expired_token"}, "The code expired before it was entered. Start again for a new one."),
+                             ({"error": "device_flow_disabled"}, "prherd's GitHub app can't sign in this way right now. "
+                                                                 "Paste a token instead."),
+                             ({"error": "incorrect_device_code", "error_description": "The device_code provided is not valid."},
+                              "GitHub didn't sign you in: The device_code provided is not valid.")):
+            result, _, _, _ = self.device_flow(answer)
+            self.assertEqual(result, says, answer)
+            self.assertIsNone(ca.load_signin("github.com"))
+        result, _, _, _ = self.device_flow(start={"error": "device_flow_disabled"})
+        self.assertEqual(result, "prherd's GitHub app can't sign in this way right now. Paste a token instead.")
+        # Out of time by its own clock too, if GitHub never says so.
+        with mock.patch.object(ca.time, "monotonic", side_effect=[0, 1000]):
+            result, _, _, _ = self.device_flow({"error": "authorization_pending"})
+        self.assertEqual(result, "The code expired before it was entered. Start again for a new one.")
+        os.environ["GH_TOKEN"] = ""
+        with mock.patch.object(ca, "send", mock.Mock(side_effect=ca.GitHubError("can't reach github.com: offline"))):
+            with self.assertRaisesRegex(ca.SignInFailed, "^Couldn't start signing in: can't reach github.com: offline$"):
+                ca.sign_in("github.com", print, lambda _: False)
+
+    def test_device_flow_can_be_cancelled(self):
+        os.environ["GH_TOKEN"] = ""
+        sent = []
+        send = lambda method, url, body=None, headers=None: sent.append(url) or response(200, {
+            "device_code": "dc", "user_code": "C-D", "verification_uri": "https://github.com/login/device", "interval": 5})
+        with mock.patch.object(ca, "send", send), self.assertRaisesRegex(ca.SignInFailed, "^Sign-in cancelled.$"):
+            ca.sign_in("github.com", lambda *_: None, lambda seconds: True)
+        self.assertEqual(sent, ["https://github.com/login/device/code"])  # never asked for the token
+
+    def test_pasted_token_and_gh_signin(self):
+        os.environ["GH_TOKEN"] = ""
+        for junk in ("", "  ", "two words"):
+            with self.assertRaisesRegex(ca.SignInFailed, "doesn't look like a token"):
+                ca.use_token("github.com", junk)
+        with mock.patch.object(ca, "send", FakeGitHub()):
+            self.assertEqual(ca.use_token("ghe.example", " ghp_x \n")["login"], "watcher")
+        self.assertEqual(ca.load_signin("ghe.example")["token"], "ghp_x")
+        refused = lambda *_: response(401, {"message": "Bad credentials"})
+        with mock.patch.object(ca, "send", refused), self.assertRaisesRegex(ca.SignInFailed, "^GitHub didn't accept that token"):
+            ca.use_token("github.com", "ghp_bad")
+        self.assertIsNone(ca.load_signin("github.com"))  # not kept
+        gh = subprocess.CompletedProcess([], 0, "gho_from_gh\n", "")
+        with mock.patch.object(ca, "find_gh", return_value="/usr/bin/gh"), mock.patch("subprocess.run", return_value=gh) as ran, \
+                mock.patch.object(ca, "send", FakeGitHub()):
+            self.assertEqual(ca.use_gh("github.com")["via"], "gh")
+        self.assertEqual(ran.call_args.args[0], ["/usr/bin/gh", "auth", "token", "--hostname", "github.com"])
+        with mock.patch.object(ca, "find_gh", return_value=None), self.assertRaisesRegex(ca.SignInFailed, "gh isn't signed in"):
+            ca.use_gh("github.com")
+        with mock.patch.object(ca, "find_gh", return_value="/usr/bin/gh"), \
+                mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", "not logged in")):
+            self.assertIsNone(ca.gh_token("github.com"))
+
+    def test_sign_ins_are_kept_in_the_keychain_or_a_private_file(self):
+        os.environ["GH_TOKEN"] = ""
+        ca.save_signin("github.com", {"token": "kc", "via": "browser"})
+        self.assertEqual(list(self.keychain), ["github.com"])
+        self.assertFalse(os.path.exists(ca.TOKENS))
+        self.assertEqual(ca.load_signin("github.com")["where"], ca.WHERE)
+        # No keychain to use: a file only this user can read, written that way from the start.
+        with mock.patch.object(ca, "keychain", return_value=None):
+            ca.save_signin("ghe.example", {"token": "file", "via": "pasted"})
+            self.assertEqual(os.stat(ca.TOKENS).st_mode & 0o777, 0o600)
+            ca.SIGNINS.clear()
+            self.assertEqual((ca.load_signin("ghe.example")["token"], ca.load_signin("ghe.example")["where"]),
+                             ("file", ca.TOKENS))
+            ca.sign_out("ghe.example")
+            self.assertIsNone(ca.load_signin("ghe.example"))
+        ca.sign_out("github.com")
+        self.assertEqual((self.keychain, ca.credentials("github.com")), ({}, None))
+        # The settings file never holds one.
+        with mock.patch.object(ca, "CONFIG", f"{self.home.name}/prherd.json"):
+            ca.save_settings(ca.load_settings())
+            self.assertNotIn("kc", pathlib.Path(ca.CONFIG).read_text())
+
+    def test_keychain_commands_never_put_the_secret_in_an_argument(self):
+        real = KEYCHAIN
+        done = lambda out="": subprocess.CompletedProcess([], 0, out, "")
+        with mock.patch.object(ca.sys, "platform", "darwin"), mock.patch.object(ca, "run_quiet") as ran:
+            ran.side_effect = [done(), done("s3cret\n")]
+            self.assertTrue(real("save", "github.com", "s3cret"))
+        argv, stdin = ran.call_args_list[0].args
+        self.assertEqual(argv, ["/usr/bin/security", "-i"])
+        self.assertIn("-w s3cret", stdin)
+        self.assertTrue(all("s3cret" not in " ".join(call.args[0]) for call in ran.call_args_list))
+        with mock.patch.object(ca.sys, "platform", "linux"), mock.patch.object(ca.shutil, "which", return_value="/usr/bin/secret-tool"), \
+                mock.patch.object(ca, "run_quiet") as ran:
+            ran.side_effect = [done(), done("s3cret")]
+            self.assertTrue(real("save", "github.com", "s3cret"))
+            self.assertEqual(ran.call_args_list[0].args, (["/usr/bin/secret-tool", "store", "--label=prherd: github.com",
+                                                           "service", "prherd", "host", "github.com"], "s3cret"))
+            ran.side_effect = [subprocess.CompletedProcess([], 1, "", "")]
+            self.assertEqual(real("read", "github.com"), "")  # nothing saved
+            ran.side_effect = [None]
+            self.assertIsNone(real("read", "github.com"))  # no keyring running: fall back to the file
+        with mock.patch.object(ca.sys, "platform", "linux"), mock.patch.object(ca.shutil, "which", return_value=None):
+            self.assertIsNone(real("read", "github.com"))
+
+    def test_headless_needs_a_sign_in(self):
+        os.environ["GH_TOKEN"] = ""
+        with mock.patch.object(ca, "send", offline), self.assertRaises(SystemExit) as e:
+            ca.main(["--headless", "octo/direct-repo"])
+        self.assertEqual(str(e.exception), "not signed in to github.com: set GH_TOKEN, or sign in from the window")
+        with mock.patch.object(ca, "send", offline), self.assertRaises(SystemExit) as e:
+            ca.main(["--headless", "ghe.example/o/r"])
+        self.assertEqual(str(e.exception), "not signed in to ghe.example: set GH_ENTERPRISE_TOKEN, or sign in from the window")
+
     def test_rest_listings_follow_every_page(self):
         pages = {"https://api.github.com/repos/o/r/issues/7/comments?per_page=100":
                  ([{"id": 1}], '<https://api.github.com/repositories/9/issues/7/comments?page=2>; rel="next", <x>; rel="last"'),
@@ -2091,11 +2251,11 @@ class Test(unittest.TestCase):
         with mock.patch.object(ca.sys, "platform", "win32"), mock.patch("subprocess.run", return_value=done(1)):
             self.assertEqual(ca.reveal(path), "")  # Explorer exits 1 when it worked
 
-    def bare_window(self, fake, check):
-        """window(), launched with no repos: none saved, none passed."""
+    def bare_window(self, fake, check, config=None):
+        """window(), launched with no repos passed, and none saved unless config is a settings file that has some."""
         gui = ca.gui
         with mock.patch.object(ca, "gui", lambda targets, mode, interval: gui([], mode, interval)):
-            self.window(fake, check)
+            self.window(fake, check, config=config)
 
     def until(self, root, done, what):
         """Pump the window until done() is true."""
@@ -2160,6 +2320,92 @@ class Test(unittest.TestCase):
 
         with mock.patch.object(ca, "setup_checks", checks):
             self.bare_window(FakeGitHub(reactions=THUMBS, fail=["octo/missing"]), check)
+
+    def test_window_asks_for_a_sign_in_and_signs_in_with_the_browser(self):
+        from tkinter import ttk
+        os.environ["GH_TOKEN"] = ""
+        fake = FakeGitHub(reactions=THUMBS)
+        fake.approved = False
+        config = f"{self.home.name}/prherd.json"
+        pathlib.Path(config).write_text(json.dumps({"repos": [REPO]}))
+
+        def check(root, tree, buttons, wait_for):
+            app = root.app
+            self.until(root, lambda: app.signin_banner.winfo_manager(), "asked for a sign-in")
+            self.assertEqual(app.signin_banner.bold.cget("text"), "Not signed in to github.com.")
+            self.logged(root, "github.com: not signed in; its repos wait until you sign in")
+            self.assertEqual([what for what, _ in fake.calls], [])  # nothing asked of GitHub signed out
+            app.sign_in("github.com")
+            window = app.signing
+            self.until(root, lambda: window.code.cget("text") == "WDJB-MJHT", "showed the code")
+            self.assertEqual(str(window.open_button.cget("state")), "normal")
+            with mock.patch.object(ca.webbrowser, "open") as opened:
+                window.open_button.invoke()
+            opened.assert_called_once_with("https://github.com/login/device")
+            self.assertEqual(root.clipboard_get(), "WDJB-MJHT")
+            fake.approved = True
+            self.until(root, lambda: app.signing is None, "closed the sign-in")
+            wait_for("Thumbs up")  # polled at once
+            self.assertEqual((app.signin_banner.winfo_manager(), app.login.cget("text")), ("", "watcher"))
+            self.logged(root, "github.com: signed in as watcher")
+            self.assertEqual(self.keychain and ca.load_signin("github.com")["token"], "gho_signed_in")
+
+            # The Account pane says who, how, where it's kept and what it may do; and signs out.
+            app.settings()
+            prefs = app.prefs
+            prefs.pane.set("account")
+            prefs.show_pane()
+            said = lambda: " ".join(self.texts(prefs.account_cards))
+            self.until(root, lambda: "Signed in as watcher" in said(), "said who's signed in")
+            self.assertIn("Signed in as watcher with your browser · kept in your keyring\nPermissions: repo, workflow", said())
+            self.assertIn("repo", self.texts(prefs.panes["account"]))
+            sign_out = next(b for b in self.kin(prefs.account_cards, ttk.Button) if b.cget("text") == "Sign out")
+            sign_out.invoke()
+            self.until(root, lambda: app.signin_banner.winfo_manager(), "asked for a sign-in again")
+            self.until(root, lambda: "Not signed in." in said(), "said it's signed out")
+            self.assertEqual(self.keychain, {})
+            self.assertEqual({b.cget("text") for b in self.kin(prefs.account_cards, ttk.Button)},
+                             {"Sign in…", "Paste a token…"} | ({"Use gh's sign-in"} if ca.find_gh() else set()))
+
+            # A token GitHub stops taking: the banner, not a failure every poll.
+            ca.save_signin("github.com", {"token": "revoked", "via": "pasted"})
+            app.signed_out.clear()
+            fake.answer = lambda *_: response(401, {"message": "Bad credentials"})
+            app.refresh(REPO)
+            self.until(root, lambda: app.signin_banner.winfo_manager(), "asked for a sign-in after a 401")
+            self.assertIsNone(ca.load_signin("github.com"))
+
+        self.bare_window(fake, check, config=config)
+
+    def test_window_signs_in_with_a_pasted_token_and_says_what_failed(self):
+        os.environ["GH_TOKEN"] = ""
+        fake = FakeGitHub()
+
+        def check(root, tree, buttons, wait_for):
+            app = root.app
+            app.sign_in("ghe.example")  # an Enterprise server: there's no browser sign-in to offer there
+            window = app.signing
+            self.assertFalse(window.browser)
+            window.token.set("ghp_bad")
+            fake.answer = lambda *_: response(401, {"message": "Bad credentials"})
+            window.go_button.invoke()
+            self.until(root, lambda: "accept" in window.status.cget("text"), "said it failed")
+            self.assertEqual(str(window.status.cget("style")), "Problem.TLabel")
+            fake.answer = lambda host, what, payload: FakeGitHub.answer(fake, host, what, payload)
+            ca.REJECTED.clear()
+            window.entry.event_generate("<Return>")
+            self.until(root, lambda: app.signing is None, "closed once signed in")
+            self.assertEqual(ca.load_signin("ghe.example")["via"], "pasted")
+            # Cancel stops a browser sign-in that's waiting.
+            fake.approved = False
+            app.sign_in("github.com")
+            window = app.signing
+            self.until(root, lambda: window.code.cget("text") == "WDJB-MJHT", "showed the code")
+            window.cancel_button.invoke()
+            self.assertTrue(window.stop.is_set())
+            self.assertIsNone(app.signing)
+
+        self.window(fake, check)
 
     def test_first_run_stays_away_while_launch_repos_arrive(self):
         def watching(root, tree, buttons, wait_for):
@@ -2807,7 +3053,7 @@ class Test(unittest.TestCase):
             prefs = app.prefs
             tabs = [w for w in self.kin(prefs.strip, ttk.Radiobutton)]
             self.assertTrue(all(str(tab.cget("takefocus")) != "0" for tab in tabs))
-            tabs[1].invoke()
+            next(tab for tab in tabs if tab.cget("text") == "Repositories").invoke()
             root.update()
             line = prefs.repo_rows[REPO].line
             for widget in (line, prefs.repo_rows[REPO].switch, *self.kin(line, ttk.Button)):

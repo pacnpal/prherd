@@ -7,8 +7,8 @@ Codex (chatgpt-codex-connector) says "reviewed, no findings" with a +1 reaction
 on the PR body, or with a "Didn't find any major issues" comment naming the
 reviewed commit. Neither is a review or a status check.
 
---force merges immediately instead of queuing with --auto.
---admin does the same and bypasses branch protection (gh pr merge --admin).
+--force merges immediately instead of queuing with auto-merge.
+--admin does the same and bypasses branch protection.
 
 A PR labeled do-not-merge is never merged, whatever Codex says.
 """
@@ -79,6 +79,10 @@ class GitHubError(RuntimeError):
 
 class Unauthorized(GitHubError):
     """GitHub rejected the token, or there's none: the host needs signing in to."""
+
+    def __init__(self, text, host):
+        super().__init__(text)
+        self.host = host
 
 
 def local_api():
@@ -178,7 +182,7 @@ def call(host, method, url, body=None):
         token = credentials(host)
         if not token:  # nothing prherd does works signed out, and asking anyway spends the address's rate limit
             raise Unauthorized(f"GitHub rejected the sign-in for {host}; sign in again" if host in REFUSED else
-                               f"not signed in to {host}")
+                               f"not signed in to {host}", host)
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
                    "User-Agent": f"prherd/{__version__}", "Authorization": f"Bearer {token}"}
         if data is not None:
@@ -188,7 +192,7 @@ def call(host, method, url, body=None):
             if refresh(host, token):
                 continue  # an expiring token, renewed
             rejected(host, token)
-            raise Unauthorized(f"GitHub rejected the sign-in for {host}; sign in again")
+            raise Unauthorized(f"GitHub rejected the sign-in for {host}; sign in again", host)
         wait = rate_limited(status, head, raw)
         if wait is not None:
             if wait > RATE_WAIT or attempt == 2:
@@ -360,6 +364,14 @@ def credentials(host):
     return saved["token"] if saved and saved["token"] not in REJECTED else None
 
 
+def signed_in(host):
+    """Whether there's a token for host to send. A renewal that can't reach GitHub is a blip, not a sign-out."""
+    try:
+        return bool(credentials(host))
+    except GitHubError:
+        return True
+
+
 def oauth(host, path, **fields):
     """A form POST to GitHub's OAuth endpoints, answered in JSON. GitHub says what went wrong in "error"."""
     status, _, raw = send("POST", f"{endpoints(host)[2]}/{path}", urllib.parse.urlencode(fields).encode(),
@@ -436,7 +448,7 @@ def sign_in(host, show, wait):
         raise SignInFailed(DEVICE_ERRORS.get(start.get("error"), "Couldn't start signing in: "
                                              f"{start.get('error_description') or start.get('error') or start}"))
     show(start["user_code"], start.get("verification_uri") or f"https://{host}/login/device")
-    interval = int(start.get("interval") or 5)
+    interval = float(start.get("interval") or 5)
     deadline = time.monotonic() + int(start.get("expires_in") or 900)
     while True:
         if wait(interval):
@@ -452,7 +464,7 @@ def sign_in(host, show, wait):
         if error == "authorization_pending":
             continue
         if error == "slow_down":  # GitHub adds 5 seconds, and says what the interval is now
-            interval = int(answer.get("interval") or interval + 5)
+            interval = float(answer.get("interval") or interval + 5)
             continue
         if error or "access_token" not in answer:
             raise SignInFailed(DEVICE_ERRORS.get(error, f"GitHub didn't sign you in: "
@@ -543,28 +555,36 @@ def keychain(action, host, secret=None):
     if sys.platform == "win32":
         return wincred(action, host, secret)
     if sys.platform == "darwin":
-        tool, find = "/usr/bin/security", ["find-generic-password", "-s", KEYCHAIN, "-a", host, "-w"]
-        if action == "read":
-            r = run_quiet([tool, *find])
-            return None if r is None else r.stdout.strip() if not r.returncode else "" if r.returncode == 44 else None
-        if action == "delete":
-            r = run_quiet([tool, "delete-generic-password", "-s", KEYCHAIN, "-a", host])
-            return True if r is not None and r.returncode in (0, 44) else None
+        tool = "/usr/bin/security"
+        find, gone, delete = ["find-generic-password", "-s", KEYCHAIN, "-a", host, "-w"], 44, \
+            ["delete-generic-password", "-s", KEYCHAIN, "-a", host]
         # Through `security -i` on stdin, so the secret is never in an argument list, which ps can show.
-        r = run_quiet([tool, "-i"], f"add-generic-password -U -s {KEYCHAIN} -a {host} -w {secret}\n")
-        return True if r is not None and keychain("read", host) == secret else None
-    tool = shutil.which("secret-tool")
-    if not tool:
-        return None
-    where = ["service", KEYCHAIN, "host", host]
+        store = ["-i"], f"add-generic-password -U -s {KEYCHAIN} -a {host} -w {secret}\n"
+    else:
+        tool = shutil.which("secret-tool")
+        if not tool:
+            return None
+        where = ["service", KEYCHAIN, "host", host]
+        find, gone, delete = ["lookup", *where], 1, ["clear", *where]
+        store = ["store", f"--label=prherd: {host}", *where], secret  # secret-tool reads it from stdin
+
+    def read():
+        r = run_quiet([tool, *find])
+        if r is None:
+            return None
+        if not r.returncode:
+            return r.stdout.strip()
+        # Not found: security says so with 44; secret-tool exits 1 and says nothing, where a locked or missing
+        # keyring says why.
+        return "" if r.returncode == gone and (sys.platform == "darwin" or not r.stderr.strip()) else None
+
     if action == "read":
-        r = run_quiet([tool, "lookup", *where])
-        return None if r is None else r.stdout.strip() if not r.returncode else "" if not r.stderr.strip() else None
+        return read()
     if action == "delete":
-        r = run_quiet([tool, "clear", *where])
-        return True if r is not None and not r.returncode else None
-    r = run_quiet([tool, "store", f"--label=prherd: {host}", *where], secret)  # secret-tool reads it from stdin
-    return True if r is not None and not r.returncode and keychain("read", host) == secret else None
+        r = run_quiet([tool, *delete])
+        return True if r is not None and r.returncode in (0, gone) else None
+    r = run_quiet([tool, *store[0]], store[1])
+    return True if r is not None and not r.returncode and read() == secret else None
 
 
 def wincred(action, host, secret=None):
@@ -1160,7 +1180,7 @@ def notices(repo, before, rows, streaks, state=pr_state):
     before is None on the first poll, which notifies nothing: every launch would fire a burst.
     A PR not in before is silent too, for the same reason; it notifies once its verdict changes.
     streaks is the caller's {(repo, number): failed lookups in a row}, kept current here.
-    state() is asked about each PR that left the list, which runs gh: keep this off the Tk thread.
+    state() is asked about each PR that left the list, which asks GitHub: keep this off the Tk thread.
     """
     out = []
 
@@ -1474,7 +1494,7 @@ VIEWS = {
 # wins, so a conflict comment that failed is an error. A line with none of them is "info".
 KINDS = (
     ("notice", "acc", ("notified:",)),  # first: the rest of such a line is a PR's title, which can say anything
-    ("error", "err", ("failed", "crashed", "can't")),
+    ("error", "err", ("failed", "crashed", "can't", "couldn't", "not signed in")),
     ("conflict", "bad", ("merge conflict",)),
     ("review", "warn", ("asked codex", "codex is reviewing")),
     ("codex", "ok", ("squash merging",)),
@@ -1516,6 +1536,7 @@ ICONS = {
               19.4, 15.4, 21, 17, 3, 17), (10.3, 21, 11.1, 21.8, 12.9, 21.8, 13.7, 21)),
     "trash": ((3, 6, 21, 6), (8, 6, 8, 4, 10, 2, 14, 2, 16, 4, 16, 6), (19, 6, 18, 20, 16, 22, 8, 22, 6, 20, 5, 6)),
     "plus": ((12, 5, 12, 19), (5, 12, 19, 12)),
+    "person": (("o", 12, 8, 4), (4, 21, 4.8, 17.5, 8, 15, 12, 14.5, 16, 15, 19.2, 17.5, 20, 21)),
     "merge": (("o", 6, 6, 3), ("o", 18, 18, 3), (6, 9, 6, 21), (6, 9, 6.7, 12.4, 8.6, 15.4, 11.6, 17.3, 15, 18)),
     "external": ((15, 3, 21, 3, 21, 9), (10, 14, 21, 3), (18, 13, 18, 19, 17.4, 20.4, 16, 21, 5, 21, 3.6, 20.4, 3, 19,
                                                           3, 8, 3.6, 6.6, 5, 6, 11, 6)),
@@ -1624,6 +1645,7 @@ def fonts(root):
                       "caps": cut("TkDefaultFont", -2, "bold"), "title": cut("TkDefaultFont", 6, "bold"),
                       "mono": cut("TkFixedFont")}
         root.fonts.update(hero=cut("TkDefaultFont", 13, "bold"), lead=cut("TkDefaultFont", 1))  # the first run's
+        root.fonts["code"] = cut("TkFixedFont", 12, "bold")  # the sign-in code to type on GitHub
     return root.fonts
 
 
@@ -1827,6 +1849,7 @@ def theme(root, dark, appearance="system"):
     s.map("Pick.TRadiobutton", background=[("selected", p["acc-bg"]), ("active", p["chk"])])
     # The first run: a large heading and a taller field on the window, the checks and the explainer on the side.
     s.configure("Hero.TLabel", font=f["hero"])
+    s.configure("Code.TLabel", font=f["code"])
     s.configure("Lead.TLabel", foreground=p["none-fg"], font=f["lead"])
     s.configure("Big.TEntry", padding=(10, 8))
     s.configure("Big.Primary.TButton", padding=(18, 8))
@@ -2420,6 +2443,147 @@ class MergeSheet:
         app.tree.focus_set()
 
 
+class SignIn:
+    """Signing in to a host, in a window over the main one: GitHub's device flow on github.com, where prherd's
+    OAuth app is, and a pasted token anywhere. The asking runs on a worker, which answers through app.events.
+
+    Nothing waits on it. Cancel, or closing it, stops the asking; a sign-in that's done is saved, and the App
+    told, whether or not the window is still open.
+    """
+
+    WIDTH = 380
+
+    def __init__(self, app, host, paste=False):
+        if app.signing:
+            app.signing.close()
+        app.signing = self
+        self.app, self.host, self.stop = app, host, threading.Event()
+        self.browser = not paste and host == "github.com"
+        top = self.top = tk.Toplevel(app.root)
+        top.withdraw()  # until it's themed and in place
+        top.title("Sign in to GitHub")
+        top.transient(app.root)
+        top.resizable(False, False)
+        page = ttk.Frame(top, padding=(24, 22, 24, 20))
+        page.pack(fill="both", expand=True)
+        ttk.Label(page, text="Sign in to GitHub" if host == "github.com" else f"Sign in to {host}",
+                  style="Head.TLabel").pack(anchor="w")
+        ttk.Label(page, style="Muted.TLabel", wraplength=self.WIDTH, justify="left", text=(
+            "prherd opens GitHub in your browser. Enter the code below there, and approve prherd's access."
+            if self.browser else
+            f"Paste a personal access token for {host}. A classic token needs the repo and workflow scopes; a"
+            " fine-grained one, read and write access to pull requests, issues, contents and workflows."
+        )).pack(anchor="w", pady=(4, 0))
+        body = ttk.Frame(page)
+        body.pack(fill="x", pady=(16, 0))
+        if self.browser:
+            self.code = ttk.Label(body, text="····-····", style="Code.TLabel")
+            self.code.pack()
+            self.open_button = ttk.Button(body, text="Copy code and open GitHub", style="Accent.TButton",
+                                          command=self.open, state="disabled")
+            self.open_button.pack(pady=(12, 0))
+            self.bar = ttk.Progressbar(body, mode="indeterminate", length=self.WIDTH)
+            self.bar.pack(fill="x", pady=(16, 0))
+        else:
+            self.token = tk.StringVar()
+            self.entry = ttk.Entry(body, textvariable=self.token, show="•")
+            self.entry.pack(fill="x")
+            self.entry.bind("<Return>", lambda _: self.start())
+            ttk.Button(body, text="Create a token on GitHub", style="Link.TButton",
+                       command=lambda: webbrowser.open(f"https://{host}/settings/tokens/new?scopes=repo,workflow"
+                                                       "&description=prherd")).pack(anchor="w", pady=(8, 0))
+        self.status = ttk.Label(page, style="Muted.TLabel", wraplength=self.WIDTH, justify="left")
+        self.status.pack(anchor="w", pady=(12, 0))
+        buttons = ttk.Frame(page)
+        buttons.pack(fill="x", pady=(18, 0))
+        self.cancel_button = ttk.Button(buttons, text="Cancel", style="Pane.TButton", command=self.close)
+        self.go_button = ttk.Button(buttons, text="Try again" if self.browser else "Sign in", style="Accent.TButton",
+                                    command=self.start)
+        self.cancel_button.pack(side="right")
+        if not self.browser:
+            self.go_button.pack(side="right", padx=(0, 8))
+
+        app.retheme(force=True)
+        top.update_idletasks()
+        x = app.root.winfo_rootx() + (app.root.winfo_width() - top.winfo_reqwidth()) // 2
+        y = app.root.winfo_rooty() + (app.root.winfo_height() - top.winfo_reqheight()) // 2
+        top.geometry(f"+{x}+{y}")
+        top.deiconify()
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        for key in ("<Escape>", *(("<Command-period>", "<Command-w>") if sys.platform == "darwin" else ())):
+            top.bind(key, lambda _: self.close())
+        if self.browser:
+            self.start()
+        else:
+            self.entry.focus_set()
+
+    def say(self, text, problem=False):
+        self.status.configure(text=text, style="Problem.TLabel" if problem else "Muted.TLabel")
+
+    def start(self):
+        """Ask afresh: for a code to enter, or whether the pasted token works."""
+        self.stop.set()  # an earlier attempt still waiting stops there
+        stop = self.stop = threading.Event()
+        host, events = self.host, self.app.events
+        if self.browser:
+            self.go_button.pack_forget()
+            self.code.configure(text="····-····")
+            self.open_button.configure(state="disabled")
+            self.bar.start(12)
+            self.say("Asking GitHub for a code…")
+            ask = lambda: sign_in(host, lambda code, url: events.put(("signin", self, "code", code, url)), stop.wait)
+        else:
+            token = self.token.get()
+            self.go_button.configure(state="disabled")
+            self.say("Checking the token with GitHub…")
+            ask = lambda: use_token(host, token)
+
+        def run():
+            try:
+                who = ask()
+            except SignInFailed as e:
+                events.put(("signin", self, "failed", str(e)))
+            else:
+                events.put(("signin", self, "done", who))
+
+        self.app.bg(run)
+
+    def told(self, what, *args):
+        """What the worker found: a code to show, or how it ended."""
+        if what == "code":
+            self.code_url = args
+            self.code.configure(text=args[0])
+            self.open_button.configure(state="normal")
+            self.open_button.focus_set()
+            self.say("Waiting for you to approve prherd on GitHub…")
+        elif what == "failed":
+            if self.browser:
+                self.bar.stop()
+                self.open_button.configure(state="disabled")
+                self.go_button.pack(side="right", padx=(0, 8))
+            else:
+                self.go_button.configure(state="normal")
+            self.say(args[0], problem=True)
+        elif what == "done":
+            self.close()
+
+    def open(self):
+        code, url = self.code_url
+        self.top.clipboard_clear()
+        self.top.clipboard_append(code)
+        webbrowser.open(url)
+        self.say("Code copied. Paste it on the page that opened, then approve prherd.")
+
+    def close(self):
+        """Stop asking, and take the window away."""
+        self.stop.set()
+        if self.app.signing is self:
+            self.app.signing = None
+            if self.browser:
+                self.bar.stop()  # its timer would outlive the window
+            self.top.destroy()
+
+
 class MenuBar:
     """The macOS menu bar item: the app's mark beside how many PRs are ready to merge and how many need attention,
     over a menu with the same counts and the few things worth doing without the window.
@@ -2664,7 +2828,11 @@ class App:
         self.view, self.only = saved["view"], None  # the sidebar's view, and the one repo picked there, if any
         self.adding = False  # whether + has opened the sidebar's add-a-repo entry
         self.notify = saved["notify"]  # NOTIFY_KINDS kind -> whether to notify of it; the settings window's switches
-        self.rights = {}  # repo -> whether gh's account can merge there, as far as the settings window has asked
+        self.rights = {}  # repo -> whether the account signed in can merge there, as far as Settings has asked
+        self.signing = None  # the sign-in window, while it's open
+        self.signed_out = set()  # hosts with no working sign-in: their repos aren't polled until there's one
+        self.accounts = {}  # host -> account() for it, or what went wrong asking, as Settings last heard
+        SIGNED_OUT.append(lambda host: self.events.put(("signed out", host)))  # from a worker, on a 401
         self.prefs = None  # the settings window, while it's open
         self.followers = []  # see tell()
         self.log_open = saved["log"]
@@ -2707,7 +2875,7 @@ class App:
             self.bg(self.show, repo)  # already resolved; re-resolving offline would drop it from the next save
         for target in targets:
             self.bg(self.add_repo, target)
-        self.bg(lambda: self.events.put(("account", whoami())))
+        self.bg(lambda: self.events.put(("account", whoami())))  # the sidebar's foot: who's signed in
         self.first_run = FirstRun(self, waiting=bool(saved["repos"] or targets))
         root.protocol("WM_DELETE_WINDOW", self.close)
         # Quit from the app menu or the Dock. Else Tk just exits, and the window's size and panes since the last save
@@ -2789,6 +2957,7 @@ class App:
                 bold.pack_configure(anchor="n" if wrapped else "center")  # level with the first line
 
             rest.bind("<Configure>", fit)
+            frame.bold, frame.rest = bold, rest
             return frame
 
         def resume():
@@ -2797,6 +2966,9 @@ class App:
 
         self.admin_banner = banner("Admin", self.icon("shield", "admin-fg", 14), "Admin mode.",
                                    " Merges bypass branch protection on every watched repo.")
+        self.signin_banner = banner("Admin", self.icon("alert", "admin-fg", 14), "Not signed in.",
+                                    " prherd can't list or merge pull requests there until you sign in.",
+                                    ("Sign in…", lambda: self.sign_in(min(self.signed_out))))
         self.paused_banner = banner("Paused", self.icon("pause", "text-3", 14), "Watching only.",
                                     " prherd keeps polling and still flags conflicts, but won't merge until"
                                     " Auto-merge is back on.", ("Resume merging", resume))
@@ -2808,7 +2980,7 @@ class App:
         self.body.add(side, weight=0)
         ttk.Frame(side, style="Line.TFrame", width=1).pack(side="right", fill="y")
 
-        # The foot: the way into the settings, and who gh is signed in as once it has said (see show_account()).
+        # The foot: the way into the settings, and who's signed in once GitHub has said (see show_account()).
         foot = ttk.Frame(side, style="Side.TFrame")
         foot.pack(side="bottom", fill="x")
         # What a move of a repo did, as a screen reader would say it: see announce(). Packed only while it says it.
@@ -2828,7 +3000,7 @@ class App:
         self.avatar.pack(side="left", padx=(0, 10))
         self.login = ttk.Label(who, style="Bold.Side.TLabel")
         self.login.pack(anchor="w")
-        ttk.Label(who, text="signed in to gh", image=self.dot("ok-dot", 6), compound="left",
+        ttk.Label(who, text="signed in to GitHub", image=self.dot("ok-dot", 6), compound="left",
                   style="Muted.Side.TLabel").pack(anchor="w")
 
         # The views and repos scroll as one: there can be more repos than the window is tall.
@@ -3369,7 +3541,10 @@ class App:
     def show_state(self):
         """The banners that apply under the toolbar, and the log's badge."""
         after = self.rule
-        for banner, on in ((self.admin_banner, self.live["mode"] == "admin"),
+        if self.signed_out:
+            hosts = sorted(self.signed_out)
+            self.signin_banner.bold.configure(text=f"Not signed in to {', '.join(hosts)}.")
+        for banner, on in ((self.signin_banner, bool(self.signed_out)), (self.admin_banner, self.live["mode"] == "admin"),
                            (self.paused_banner, not self.live["merging"])):
             banner.pack_forget()
             if on:
@@ -3439,6 +3614,8 @@ class App:
             self.login.configure(text=login)
             self.avatar.configure(text=login[:2].upper())
             self.account.pack(side="left")
+        else:
+            self.account.pack_forget()
 
     # The sidebar's and the toolbar's controls.
 
@@ -3481,6 +3658,42 @@ class App:
         self.prefs.top.lift()
         self.prefs.top.focus_set()
 
+    # Signing in and out. Each host has its own sign-in; see SignIn for the window that asks.
+
+    def hosts(self):
+        """The hosts there's a sign-in to show: github.com, or $GH_HOST, and each watched repo's."""
+        return sorted({default_host(), *(split(repo)[0] for repo in self.repos)})
+
+    def sign_in(self, host, paste=False):
+        SignIn(self, host, paste=paste)
+
+    def use_gh_signin(self, host):
+        def run():
+            try:
+                who = use_gh(host)
+            except SignInFailed as e:
+                return self.log(f"{host}: couldn't use gh's sign-in: {e}")
+            self.events.put(("signed in", host, who))
+
+        self.bg(run)
+
+    def signed_in(self, host, who):
+        self.signed_out.discard(host)
+        self.accounts[host] = who
+        if host == default_host():
+            self.show_account(who["login"])
+        self.log(f"{host}: signed in as {who['login']}")
+        self.show_state()
+        self.tell("account", host)
+        self.poll_now()
+
+    def sign_out(self, host):
+        def run():
+            sign_out(host)
+            self.events.put(("signed out", host))
+
+        self.bg(run)
+
     def control(self, **change):
         """A merge control changed: tell the workers, show what it means, save it."""
         self.live.update(change)
@@ -3512,7 +3725,7 @@ class App:
         def run():
             try:
                 fn(*args)
-            except Exception as e:  # e.g. gh gone: say so, rather than the thread dying quietly
+            except Exception as e:  # say so, rather than the thread dying quietly
                 self.log(f"failed: {e!r}")
 
         threading.Thread(target=run, daemon=True).start()
@@ -3544,7 +3757,7 @@ class App:
         """Poll repo now, without merging, and show what's found. asked is the repo's epoch when this was asked
         for, if it was for later: by the time it runs the repo may have been removed, or set inactive."""
         details, started, (epoch, live) = {}, time.monotonic(), self.epoch_of(repo)  # before the check: see poll_all()
-        if repo in self.inactive or asked not in (None, epoch):
+        if repo in self.inactive or asked not in (None, epoch) or not self.can_poll(repo):
             return
         try:  # show it now; merge on the next tick
             rows = poll(repo, self.log, lambda: None, details, live)
@@ -3552,6 +3765,15 @@ class App:
             self.notice(repo, started, rows, epoch)
         except Exception as e:
             self.log(f"{repo}: poll crashed; retrying next interval ({e!r})")
+
+    def can_poll(self, repo):
+        """Whether there's a sign-in to poll repo with. Without one the banner asks for it, rather than every poll
+        failing. On a worker: a token about to expire is renewed here."""
+        host = split(repo)[0]
+        if host in self.signed_out or not signed_in(host):
+            self.events.put(("signed out", host))
+            return False
+        return True
 
     def show(self, repo, wake=False):
         """List repo, if it isn't, and poll it. With wake, set it active first if it's inactive: after it's
@@ -3563,7 +3785,7 @@ class App:
 
     def notice(self, repo, started, rows, epoch):
         """Post the notifications a poll of repo is worth, and count its merges. The poll began at started, by
-        time.monotonic(), in that epoch of the repo's (see self.epochs). This runs gh (notices() asks about each
+        time.monotonic(), in that epoch of the repo's (see self.epochs). This asks GitHub (notices() asks about each
         PR that left the list), so on a worker thread."""
         with self.noticing:  # a tick's poll and a refresh can have the same repo at once
             # A list older than the one last compared would bring back a PR that merged in between, to be
@@ -3576,7 +3798,7 @@ class App:
                 for key in [key for key in self.streaks if key[0] == repo]:  # nor failed lookups to count on from
                     del self.streaks[key]
             found = notices(repo, self.seen.get(repo), rows, self.streaks, state=pr_state)
-            if epoch != self.epochs.get(repo, 0):  # passed while notices() asked gh about the PRs that left
+            if epoch != self.epochs.get(repo, 0):  # passed while notices() asked GitHub about the PRs that left
                 return
             if rows is not None:  # a listing that failed is no list to compare the next one with
                 self.newest[repo], self.based[repo] = started, epoch
@@ -3598,11 +3820,13 @@ class App:
                 details, started, (epoch, live) = {}, time.monotonic(), self.epoch_of(repo)
                 if not self.watching(repo):  # removed or set inactive since the tick
                     continue
+                if not self.can_poll(repo):
+                    continue
                 mode = lambda repo=repo: self.live["mode"] if self.live["merging"] and self.watching(repo) else None
                 rows = poll(repo, self.log, mode, details, live)
                 self.events.put(("prs", repo, rows, details, epoch))
                 self.notice(repo, started, rows, epoch)
-        except Exception as e:  # e.g. gh missing; log it rather than kill the thread silently
+        except Exception as e:  # log it rather than kill the thread silently
             self.log(f"poll crashed; retrying next interval ({e!r})")
         finally:
             self.events.put(("done",))  # else busy stays set and polling stops for good
@@ -3667,6 +3891,22 @@ class App:
                 self.busy = False
             elif kind == "account":
                 self.show_account(rest[0])
+            elif kind == "signin":  # from a sign-in window's worker
+                window, what, *args = rest
+                if what == "done":
+                    self.signed_in(window.host, args[0])
+                if self.signing is window:
+                    window.told(what, *args)
+            elif kind == "signed out" and rest[0] not in self.signed_out:
+                self.signed_out.add(rest[0])
+                self.log(f"{rest[0]}: not signed in; its repos wait until you sign in")
+                self.accounts.pop(rest[0], None)
+                if rest[0] == default_host():
+                    self.show_account("")
+                self.show_state()
+                self.tell("account", rest[0])
+            elif kind == "signed in":
+                self.signed_in(*rest)
             elif kind == "tell":
                 self.tell(*rest)
             elif kind == "merged":
@@ -4035,14 +4275,14 @@ def tile(app, color, size, icon=None, ink="#FFFFFF"):
 
 
 class Settings:
-    """The settings window, after design/Settings.dc.html: five panes under a row of tabs.
+    """The settings window, after design/Settings.dc.html: six panes under a row of tabs.
 
     It keeps nothing of its own. Each control is one of the App's variables or calls one of its methods, and
     acts at once, so there's no OK or Apply and the toolbar and sidebar always agree with it.
     """
 
-    PANES = (("general", "General", "gear"), ("repos", "Repositories", "book"), ("merging", "Merging", "merging"),
-             ("codex", "Codex", "sparkle"), ("notify", "Notifications", "bell"))
+    PANES = (("general", "General", "gear"), ("account", "Account", "person"), ("repos", "Repositories", "book"),
+             ("merging", "Merging", "merging"), ("codex", "Codex", "sparkle"), ("notify", "Notifications", "bell"))
     WIDTH = 600  # of the column of cards, as in the design
     LOOKS = (("light", "Light"), ("dark", "Dark"), ("system", "Match system"))
     # The appearance previews are always in their own colors, whatever the window's: from the design.
@@ -4144,6 +4384,8 @@ class Settings:
         """News from the App: see App.tell()."""
         if what == "repos":
             self.show_repos()
+            if self.app.hosts() != self.shown_hosts:  # a repo on another host: it needs its own sign-in
+                self.show_accounts()
         elif what == "rights":
             repo, answer = args
             if answer is None:
@@ -4157,6 +4399,12 @@ class Settings:
             self.repo_note.configure(text=args[0] or self.REPO_NOTE, style="Fineprint.TLabel")
         elif what == "login":
             self.login.set(args[0])
+        elif what == "account":  # GitHub's answer about a host's sign-in, or news that it changed
+            if len(args) > 1:
+                self.app.accounts[args[0]] = args[1]
+            else:
+                self.asked_hosts.discard(args[0])  # changed: ask again
+            self.show_accounts()
 
     def paint(self, p):
         """Color what ttk.Style can't: the canvases."""
@@ -4332,7 +4580,7 @@ class Settings:
         self.repo_rows = {}  # repo -> its row; show_repos() keeps them in step with the App's repos
         self.listed = ([], [])  # the active and the inactive repos those rows were made for
         self.moved = 0  # when a row was last removed or switched to the other list, by time.monotonic()
-        self.asked, self.unknown = set(), set()  # the repos whose merge rights gh was asked for, and couldn't say
+        self.asked, self.unknown = set(), set()  # the repos whose merge rights GitHub was asked for, and couldn't say
         form = ttk.Frame(card, style="Group.TFrame", padding=10)
         form.pack(fill="x")
         ttk.Button(form, text="Add", style="Primary.TButton", command=self.add).pack(side="right", padx=(8, 0))
@@ -4360,7 +4608,7 @@ class Settings:
         self.app.add()
 
     def show_repos(self):
-        """The repo list as the App has it now: each repo's open PRs, and whether gh's account can merge there."""
+        """The repo list as the App has it now: each repo's open PRs, and whether the account can merge there."""
         app = self.app
         active, idle = app.watched(), [repo for repo in app.repos if repo in app.inactive]
         if self.listed != (active, idle):
@@ -4374,7 +4622,7 @@ class Settings:
                 self.fit()
         for repo, row in self.repo_rows.items():
             rows = app.rows.get(repo)
-            if repo in app.inactive:  # nothing is asked of gh about it, its merge rights included
+            if repo in app.inactive:  # nothing is asked of GitHub about it, its merge rights included
                 row.note.configure(text="not polled")
                 continue
             row.note.configure(text="couldn't list its pull requests" if repo in app.failed else
@@ -4507,6 +4755,85 @@ class Settings:
         if self.panes["merging"].winfo_manager():  # it's the pane that's up, and now a different height
             self.fit()
 
+    # What each scope prherd asks for lets it do, as the Account pane lists them.
+    SCOPE_HELP = {"repo": "Read pull requests and merge them, comment and label, in private repos too.",
+                  "workflow": "Update a fork's branch when its base changed a workflow file. GitHub refuses that"
+                              " without it."}
+    VIA = {"browser": "with your browser", "pasted": "with a pasted token", "gh": "with gh's sign-in"}
+
+    def build_account(self, pane):
+        self.account_cards = ttk.Frame(self.section(pane, "GitHub accounts"))
+        self.account_cards.pack(fill="x")
+        ttk.Label(pane, style="Fineprint.TLabel", wraplength=self.WIDTH, justify="left", text=(
+            "One sign-in for each GitHub host you watch repos on. $GH_TOKEN or $GITHUB_TOKEN, if set, wins for"
+            " github.com; $GH_ENTERPRISE_TOKEN for an Enterprise server.")).pack(anchor="w", padx=4, pady=(0, 22))
+        scopes = self.card(self.section(pane, "What prherd asks GitHub for"))
+        for scope in SCOPES:
+            self.row(scopes, scope, self.SCOPE_HELP[scope], style="Mono.Group.TLabel")
+        self.asked_hosts = set()  # hosts asked about since this window opened
+        self.show_accounts()
+
+    def show_accounts(self):
+        """A card for each host: who's signed in, how, and what the token may do, with what can be done about it."""
+        app = self.app
+        self.shown_hosts = app.hosts()
+        for child in self.account_cards.winfo_children():
+            child.destroy()
+        has_gh = bool(find_gh())
+        for host in app.hosts():
+            if host not in self.asked_hosts:  # what GitHub says about it, once a window: it's a request
+                self.asked_hosts.add(host)
+                app.bg(lambda host=host: app.events.put(("tell", "account", host, self.ask(host))))
+            who = app.accounts.get(host)
+            card = self.card(self.account_cards)
+            name = env_token(host)[0]
+            if isinstance(who, dict):
+                how = f"from ${who['via']}" if who["via"] == name else self.VIA.get(who["via"], "")
+                where = who.get("where") or ""
+                if where.startswith(os.path.expanduser("~") + os.sep):
+                    where = "~" + where[len(os.path.expanduser("~")):]
+                help = " ".join(filter(None, (f"Signed in as {who['login']}", how, f"· kept in {where}" if where
+                                              else "")))
+                granted = ("set on the token itself" if who["scopes"] is None else
+                           ", ".join(who["scopes"]) or "none")
+                help += f"\nPermissions: {granted}"
+                missing = [scope for scope in SCOPES if who["scopes"] is not None and scope not in who["scopes"]]
+                if missing:
+                    help += f". Missing {', '.join(missing)}: sign in again to grant it."
+            else:
+                help = who if isinstance(who, str) else "Checking…"
+            row = self.row(card, host, help, image=self.app.icon("person", "text-3", 18))
+            buttons = self.right(row, ttk.Frame(row, style="Group.TFrame"))
+            if name:  # the environment's token: changed where it's set, not here
+                continue
+            if isinstance(who, dict):
+                ttk.Button(buttons, text="Sign out", command=lambda host=host: self.sign_out(host)).pack(side="right")
+                continue
+            ttk.Button(buttons, text="Sign in…", style="Accent.TButton",
+                       command=lambda host=host: app.sign_in(host, paste=host != "github.com")).pack(side="right")
+            if host == "github.com":
+                ttk.Button(buttons, text="Paste a token…", command=lambda: app.sign_in("github.com", paste=True)).pack(
+                    side="right", padx=(0, 6))
+            if has_gh:
+                ttk.Button(buttons, text="Use gh's sign-in", command=lambda host=host: app.use_gh_signin(host)).pack(
+                    side="right", padx=(0, 6))
+        self.fit()
+
+    @staticmethod
+    def ask(host):
+        try:
+            return account(host)
+        except Unauthorized as e:
+            text = str(e)
+            return "Not signed in." if text.startswith("not signed in") else text[0].upper() + text[1:] + "."
+        except GitHubError as e:
+            return f"Couldn't check: {e}"
+
+    def sign_out(self, host):
+        self.app.accounts[host] = "Signing out…"
+        self.show_accounts()
+        self.app.sign_out(host)
+
     def build_codex(self, pane):
         app = self.app
         known = BOT_ID == 199175422  # else it's whoever BOT_ID names
@@ -4587,6 +4914,13 @@ class FirstRun:
         elif what == "checks" and self.screen:
             for row, result in zip(self.checks, args[0]):
                 self.show_check(row, *result)
+            if all(ok for ok, _, _ in args[0]):
+                self.signin.pack_forget()
+            else:
+                self.signin.pack(fill="x", pady=(6, 4), after=self.checks[-1])
+            self.refit()
+        elif what == "account" and self.up:  # signed in or out: check again
+            self.check()
 
     def show(self):
         """Put the screen up, or take it down, to match the repo list."""
@@ -4706,6 +5040,13 @@ class FirstRun:
         ttk.Button(head, text="Re-check", style="Link.Side.TButton", command=self.check).pack(
             side="right")
         self.checks = [self.check_row(aside, title) for title in self.CHECKS]
+        host = default_host()
+        self.signin = ttk.Frame(aside, style="Side.TFrame")  # shown while the sign-in check fails
+        ttk.Button(self.signin, text="Sign in with GitHub", style="Accent.TButton",
+                   command=lambda: app.sign_in(host, paste=host != "github.com")).pack(side="left")
+        if find_gh():  # people who used prherd with gh stay signed in, if they want
+            ttk.Button(self.signin, text="Use gh's sign-in", command=lambda: app.use_gh_signin(host)).pack(
+                side="left", padx=(8, 0))
         for row in self.checks:
             wrapped.append((row.problem, aside, 36, 9999))  # beside it: the bullet, and a little to spare
         rights = self.check_row(aside, "Merge rights")  # not one of the checks: there's no repo to ask about yet
@@ -4811,7 +5152,7 @@ def parse(argv=None):
     # Both write mode, so the last flag wins: `--admin --force` runs as --force.
     # None means "not given", so the window falls back to its saved settings.
     p.add_argument("--force", dest="mode", action="store_const", const="force", default=None,
-                   help="merge now instead of queuing with --auto")
+                   help="merge now instead of queuing with auto-merge")
     p.add_argument("--admin", dest="mode", action="store_const", const="admin",
                    help="merge now and bypass branch protection")
     p.add_argument("--interval", type=positive, help="seconds between polls (default 60)")
@@ -4827,6 +5168,9 @@ def main(argv=None):
         return gui(a.repos, a.mode, a.interval)
     try:
         repos = [resolve(t) for t in a.repos or [os.environ.get("REPO", ".")]]
+    except Unauthorized as e:  # headless signs in from the environment, or with what the window saved
+        name = "GH_TOKEN" if e.host == "github.com" or e.host.endswith(".ghe.com") else "GH_ENTERPRISE_TOKEN"
+        sys.exit(f"{e}: set {name}, or sign in from the window")
     except RuntimeError as e:
         sys.exit(f"can't resolve repo: {e}")
     watch(repos, a.mode or "", a.interval or 60)
