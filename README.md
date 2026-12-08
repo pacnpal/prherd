@@ -31,15 +31,29 @@ prherd talks to GitHub's API itself, so it doesn't need the GitHub CLI. It needs
 account with merge rights on the repos, and you sign in once from the window (see
 [Signing in](#signing-in)).
 
-- **Download an app** from [Releases](https://github.com/pacnpal/prherd/releases/latest):
-  - **macOS:** a `.dmg` for Apple silicon (`arm64`) or Intel (`x64`).
-  - **Windows:** a `.zip` for x64, ARM (`arm64`) or 32-bit (`x86`).
-  - **Linux (x64 or arm64):** a `.deb` (Debian, Ubuntu), `.rpm` (Fedora, RHEL, openSUSE), `.pkg.tar.zst`
-    (Arch), or an `.AppImage` or `.tar.gz` for anything else. They need glibc 2.31 or newer (Debian 11,
-    Ubuntu 20.04, RHEL 9 and later).
+- **Windows:** `winget install pacnpal.prherd`, or download the installer from
+  [Releases](https://github.com/pacnpal/prherd/releases/latest): `-setup.exe` for x64, ARM (`arm64`)
+  or 32-bit (`x86`). It installs for just you, with no admin prompt, adds prherd to the Start menu and
+  uninstalls from Settings > Apps. There's a `.zip` of each too, to run without installing. The app
+  isn't code-signed, so a downloaded installer gets a SmartScreen prompt: choose **More info**, then
+  **Run anyway**. winget skips that prompt.
+- **Linux (x64 or arm64):**
 
-  Each is self-contained, so it needs no Python. The Windows app isn't code-signed, so
-  the first time it runs, choose **More info**, then **Run anyway**.
+  ```sh
+  curl -fsSL https://github.com/pacnpal/prherd/releases/latest/download/install.sh | sh
+  ```
+
+  It installs the `.deb` (Debian, Ubuntu), `.rpm` (Fedora, RHEL, openSUSE) or `.pkg.tar.zst` (Arch)
+  with your package manager, after checking it against the release's checksums, and asks for sudo to
+  do it. On other distributions, or with `PRHERD_FORMAT=tar.gz`, it puts the app in `~/.local`
+  without sudo. You can also download any of those files, or an `.AppImage`, from Releases yourself.
+  They need glibc 2.31 or newer (Debian 11, Ubuntu 20.04, RHEL 9 and later). To uninstall, remove
+  the `prherd` package, or delete `~/.local/share/prherd`, `~/.local/bin/prherd` and
+  `~/.local/share/applications/prherd.desktop`.
+- **macOS:** download the `.dmg` from [Releases](https://github.com/pacnpal/prherd/releases/latest),
+  for Apple silicon (`arm64`) or Intel (`x64`).
+
+  Each build is self-contained, so it needs no Python.
 - **Run from source:** Python 3 with tkinter (the python.org macOS installer includes
   it), then `./prherd.py`.
 
@@ -370,3 +384,7 @@ every push to `main` that touches the app.
 
 A 👍 or clean comment from Codex means Codex found nothing — it says nothing about other
 reviewers or human approval. Point this at repos where that is the bar you want.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

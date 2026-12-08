@@ -2,8 +2,8 @@
 
 The **Release** workflow (`.github/workflows/release.yml`) builds prherd for macOS,
 Windows and Linux, signs and notarizes the macOS app, writes the release notes, and
-publishes a GitHub release. The Windows build is not code-signed (see
-[Windows](#windows-isnt-code-signed)).
+publishes a GitHub release, then updates the winget package (see [winget](#winget)). The
+Windows build is not code-signed (see [Windows](#windows-isnt-code-signed)).
 
 ## Cutting a release
 
@@ -31,13 +31,36 @@ Pull requests run only the tests (`.github/workflows/test.yml`).
 | --- | --- | --- |
 | macOS, Apple silicon | `macos-latest` | `prherd-<version>-macos-arm64.dmg`, signed, notarized and stapled |
 | macOS, Intel | `macos-15-intel` | `prherd-<version>-macos-x64.dmg`, the same |
-| Windows, x64 | `windows-latest` | `prherd-<version>-windows-x64.zip`, not code-signed |
-| Windows, ARM | `windows-11-arm` | `prherd-<version>-windows-arm64.zip`, the same |
-| Windows, 32-bit | `windows-latest`, 32-bit Python | `prherd-<version>-windows-x86.zip`, the same |
+| Windows, x64 | `windows-latest` | `prherd-<version>-windows-x64-setup.exe` and `.zip`, not code-signed |
+| Windows, ARM | `windows-11-arm` | `prherd-<version>-windows-arm64-setup.exe` and `.zip`, the same |
+| Windows, 32-bit | `windows-latest`, 32-bit Python | `prherd-<version>-windows-x86-setup.exe` and `.zip`, the same |
 | Linux, x64 | `ubuntu-24.04` | `prherd-<version>-linux-x64` as `.tar.gz`, `.deb`, `.rpm`, `.pkg.tar.zst` and `.AppImage` |
 | Linux, ARM | `ubuntu-24.04-arm` | `prherd-<version>-linux-arm64`, the same five |
+| Linux, either | the release job | `install.sh`, with the release's version written in |
 
 `SHA256SUMS.txt` covers them all.
+
+**Windows** gets an installer from `packaging/windows.iss`, built with [Inno
+Setup](https://jrsoftware.org/isinfo.php) 7.1.1. The workflow downloads it and checks it against a
+pinned SHA-256, so moving to a new version means updating `INNO_URL` and `INNO_SHA256` together. The
+installer installs for the current user (`%LOCALAPPDATA%\Programs\prherd`, no admin prompt) and offers
+all users instead. It adds a Start menu entry, an optional desktop shortcut and an uninstaller, and
+an upgrade replaces the old version in place. Its `AppId` must never change, since Windows matches
+upgrades and the uninstaller to it. Each Windows build installs its own installer silently and
+uninstalls it again before the run goes on. To build one locally, after `build.py`:
+
+```sh
+ISCC /DVersion=1.2.0 /DArch=x64 packaging\windows.iss
+```
+
+**`install.sh`** (`packaging/install.sh`) is the Linux one-liner, `curl -fsSL
+https://github.com/pacnpal/prherd/releases/latest/download/install.sh | sh`. It picks the `.deb`,
+`.rpm` or Arch package for the machine's architecture and package manager, checks it against
+`SHA256SUMS.txt`, and installs it with `apt-get`, `dnf`, `zypper`, `yum` or `pacman`. Anywhere else,
+or with `PRHERD_FORMAT=tar.gz`, it unpacks the `.tar.gz` into `~/.local` with a menu entry, without
+sudo. The release job writes the version into the copy it attaches, so each release's script installs
+that release; `PRHERD_VERSION` picks another. It was run against 1.2.0 on Ubuntu 24.04 (`.deb` and
+`.tar.gz`), Fedora (`.rpm`) and Arch.
 
 **Linux** builds inside the `python:3.13-bullseye` image, so the app links against Debian 11's
 glibc (2.31). That's the oldest glibc of the distributions still in use with Python 3.13 to
@@ -160,13 +183,44 @@ cloud HSM, so it can't simply be stored as a secret. Signing also wouldn't stop 
 warning: SmartScreen trusts a new certificate only after enough people have run what it
 signed.
 
-So the first time someone opens `prherd.exe`, Windows says it "protected your PC". Choose
-**More info**, then **Run anyway**. Each release's notes say this, and `SHA256SUMS.txt`
-lets anyone check the zip is the one the workflow built.
+So when someone runs a downloaded installer or `prherd.exe`, Windows says it "protected your
+PC". Choose **More info**, then **Run anyway**. Each release's notes say this, and
+`SHA256SUMS.txt` lets anyone check a file is the one the workflow built. `winget install
+pacnpal.prherd` doesn't get the prompt, since winget downloads the installer itself and Windows
+doesn't mark it as coming from the internet.
 
-To sign it later, add a step before **Package (Windows)** that signs
-`dist\prherd\prherd.exe` with your provider's tool, such as Azure Trusted Signing's
-action or `signtool` with a token.
+The free route to signing is [SignPath Foundation](https://signpath.org), which signs open source
+projects' release builds with its own certificate. It needs the MIT license prherd has now, a
+"Code signing policy" section in the README naming who commits, reviews and approves releases, and
+an approval in SignPath for each release. The cheapest paid route is Certum's Open Source Code
+Signing certificate in the cloud, about €49 a year. Either way, sign `dist\prherd\prherd.exe` in a
+step before **Package (Windows)**, and the installer after it, so both carry the signature.
+
+## winget
+
+The `winget` job runs after a release that isn't a prerelease. It downloads Microsoft's
+[wingetcreate](https://github.com/microsoft/winget-create), checks it's signed by Microsoft, and opens
+a pull request on [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) that moves the
+`pacnpal.prherd` package to the new version's three installers. Microsoft's bots validate it and a
+moderator merges it, usually within a few days. Until then `winget install` gets the old version.
+
+It needs two things done once:
+
+1. **Submit the first version by hand.** `wingetcreate update` only updates a package that's already
+   in winget-pkgs. On a Windows machine, with the first release that has the `-setup.exe` files:
+
+   ```powershell
+   winget install wingetcreate
+   wingetcreate new https://github.com/pacnpal/prherd/releases/download/v<version>/prherd-<version>-windows-x64-setup.exe https://github.com/pacnpal/prherd/releases/download/v<version>/prherd-<version>-windows-arm64-setup.exe https://github.com/pacnpal/prherd/releases/download/v<version>/prherd-<version>-windows-x86-setup.exe
+   ```
+
+   Use `pacnpal.prherd` as the package identifier, MIT as the license, and let it submit the pull
+   request. It signs you in to GitHub in the browser.
+2. **Add the `WINGET_TOKEN` secret**: a classic personal access token with the `public_repo` scope,
+   from the GitHub account that should open the pull requests. wingetcreate forks winget-pkgs into
+   that account the first time.
+
+Without the secret the job skips itself with a notice, so releases work either way.
 
 ## Signing in to GitHub
 
