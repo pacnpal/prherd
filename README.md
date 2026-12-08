@@ -65,7 +65,7 @@ work too).
 
 **Toolbar**
 
-- **Search**: lists only the PRs whose number, title, branch or author has every word you type. ⌘K (Ctrl+K on
+- **Search**: lists only the PRs whose number, title, branch or author has every word you type. ⌘K or ⌘F (Ctrl+K or Ctrl+F on
   Windows and Linux) puts the cursor there, and Escape clears it.
 - **Queue / Force / Admin**: the merge mode (see Behavior). While it's Admin, a banner under the toolbar says that
   merges bypass branch protection.
@@ -78,18 +78,27 @@ work too).
 
 - **Views**, each with its count: All open, Ready to merge (Thumbs up or No major issues), Codex reviewing, Needs
   attention (Merge conflict or Lookup failed), Awaiting Codex, and Don't merge. Click one to list only those PRs.
-- **Repositories**: each watched repo with its number of open PRs. Its dot is green when nothing is wrong, red when
-  one of its PRs needs attention, orange when its last poll failed, and grey until its first poll. Click a repo to
-  list only its PRs, and again to list them all.
+- **Repositories**: each watched repo with its number of open PRs. Its icon is a check when nothing is wrong, a
+  warning sign when one of its PRs needs attention, a question mark when its last poll failed, a clock until its
+  first poll, and a pause sign while it's inactive. Click a repo to list only its PRs, and again to list them all.
 - **+**: opens a field. Type `owner/repo` or a path and press Enter. You can monitor any number of repos at once.
-- **Right-click a repo** (here or in the list): Open in browser, Copy link, Refresh (without merging), Set inactive,
-  Set active, and Remove repo.
+- **Right-click a repo** (here or in the list): Open in browser, Copy link, Refresh (without merging), Move up,
+  Move down, Move to top, Move to bottom, Set inactive, Set active, and Remove repo. ⌘Z (Ctrl+Z on Windows and
+  Linux) puts a removed repo back where it was.
+- **Order**: drag a repo up or down the sidebar to put it somewhere else. A line shows where it will land, the list
+  scrolls when you drag near its edge, and Escape puts it back. Alt+Up and Alt+Down (Option on macOS) move the
+  focused repo one place, and the Move items in its menu do the same or send it to either end. The order is saved
+  and is the order of the list's groups and of Settings. A repo moves within its own group, watched or inactive.
+  With a view or search narrowing the list, a move still counts places in the sidebar's full list. ⌘Z (Ctrl+Z)
+  undoes a move. If the settings file can't be written, the move is undone and the sidebar says why.
 - **Inactive**: the repos you've set inactive, in a group of their own under the watched ones. An inactive repo
   stays in your list but isn't polled, merged or notified about, and its PRs leave the list and the counts. Click
   the group's heading to fold it away to that one line, and again to list them. To watch one again, right-click it
   and choose Set active, or click it and press **Set active**. It's polled right away. Adding an inactive repo by
   name does the same.
 - At the bottom: the account `gh` is signed in as, and the button that opens [Settings](#settings).
+- From the keyboard: Tab reaches the views and repos, Up and Down move between them, and Return or Space picks
+  one. Shift+F10 or the Menu key opens a repo's menu.
 
 **Pull requests**
 
@@ -103,7 +112,12 @@ prherd has seen since midnight). A narrow window leaves some of the counts out.
 - **Author**, and **State**: Open, Draft, or Queued if auto-merge is on.
 - **Head**: the start of the commit the PR is at. **Age**: how long since the PR last changed. A narrow window
   leaves out Head, then Age.
-- **Right-click a PR** (or Control-click on macOS): Open in browser, Copy link, Merge now, Don't merge, Allow merge, Update branch, and Request Codex review. These act on every selected PR. Double-click a PR to open it in the browser.
+- **Right-click a PR** (or Control-click on macOS): Open in browser, Copy link, Don't merge, Allow merge, Update
+  branch, Request Codex review, and Merge now. These act on every selected PR. Double-click a PR, or press Return,
+  to open it in the browser.
+- **From the keyboard**: ⌘C (Ctrl+C) copies the selected PRs' links, ⌘A (Ctrl+A) selects every listed PR, Escape
+  clears the selection, and Shift+F10 or the Menu key opens the menu. With a repo's row selected, Alt+Up and
+  Alt+Down (Option on macOS) move that repo.
 - **Select two or more PRs** and a bar over the heading offers Request Codex review, Don't merge, Allow merge, Update
   branch, and Merge now for all of them.
 - **Select one PR** and a panel about it opens on the right (see below).
@@ -140,7 +154,8 @@ Codex, even with Auto-merge off. It asks with a sheet over the window that lists
   mode is Admin. Otherwise it behaves like Force, so branch protection still applies.
 
 A merge can't be undone, so **Cancel** is the default. Return and Escape cancel.
-To merge, click the Merge button, or Tab to it and press Return or Space.
+To merge, click the Merge button, or Tab to it and press Return or Space. It's left of Cancel on Windows and
+right of it elsewhere.
 
 **Update branch** merges the base branch into the PR. That's a new commit, so
 Codex's go-ahead no longer counts until it reviews again.
@@ -191,7 +206,8 @@ the toolbar's own controls: change either and the other follows.
 - **Repositories**: the watched repos, with add and remove. Each has a badge for whether the account `gh` is
   signed in as can merge there (admin, maintain or write permission): Can merge, Can't merge, or Unknown if `gh`
   couldn't say. Each also has a switch: off sets the repo inactive and moves it to the Inactive card below, and on
-  brings it back.
+  brings it back. Drag a repo by the handle on its left to reorder, or use Alt+Up and Alt+Down (Option on macOS)
+  on the focused row. It's the same order as the sidebar's.
 - **Merging**: the Auto-merge switch, the three merge modes with what each does, and the rules that aren't
   settings: squash pinned to the head commit, the `do-not-merge` label, one conflict comment per head commit.
 - **Codex**: the account that counts as Codex, what counts as a go-ahead, and the `@codex review` comment that
