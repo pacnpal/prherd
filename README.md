@@ -1,4 +1,4 @@
-<img src="assets/prherd.png" alt="" width="96" align="right">
+<img src="assets/prherd-mark.png" alt="" width="88" align="right">
 
 # prherd
 [![Release](https://github.com/pacnpal/prherd/actions/workflows/release.yml/badge.svg)](https://github.com/pacnpal/prherd/actions/workflows/release.yml)
