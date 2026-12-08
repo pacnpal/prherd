@@ -4,7 +4,7 @@
   python packaging/build.py --version 1.2.0
 
 Writes the version into a copy of prherd.py, makes the platform's icon from
-assets/prherd.png, and runs PyInstaller:
+assets/prherd.png (macOS) or assets/prherd-mark.png (Windows), and runs PyInstaller:
 
   macOS    dist/prherd.app       (Info.plist carries the version)
   Windows  dist/prherd/          (prherd.exe carries the version and icon)
@@ -48,9 +48,13 @@ def stamp_source(version):
 
 
 def make_icon(kind):
-    """assets/prherd.png -> build/prherd.icns or .ico."""
+    """assets/prherd.png -> build/prherd.icns, or assets/prherd-mark.png -> build/prherd.ico.
+
+    macOS draws an icon as given, so it gets the padded tile and its shadow, on Apple's grid. Windows
+    icons fill their square, and that padding would leave the tile small in Explorer and the taskbar."""
     from PIL import Image
-    src = Image.open(os.path.join(ROOT, "assets", "prherd.png")).convert("RGBA")
+    name = "prherd.png" if kind == "icns" else "prherd-mark.png"
+    src = Image.open(os.path.join(ROOT, "assets", name)).convert("RGBA")
     path = os.path.join(BUILD, f"prherd.{kind}")
     if kind == "icns":
         src.save(path, format="ICNS")  # Pillow writes every size the format holds

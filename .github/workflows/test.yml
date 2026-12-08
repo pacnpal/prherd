@@ -9,7 +9,7 @@ on:
       - 'prherd.py'
       - 'test_prherd.py'
       - 'packaging/**'
-      - 'scripts/demo-gh/**'
+      - 'scripts/demo-api/**'
       - '.github/workflows/test.yml'
 
 permissions:

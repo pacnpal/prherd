@@ -2,8 +2,8 @@ name: Screenshots
 
 # Regenerate the README screenshots in docs/screenshots/ and commit them back.
 # Runs the real prherd window on a virtual display (Xvfb), fed demo data by a
-# stand-in gh (scripts/demo-gh/gh), so nothing reaches GitHub and no token is
-# needed to take the shots. See scripts/screenshots.sh.
+# stand-in for GitHub's API (scripts/demo-api/server.py), so nothing reaches
+# GitHub and no token is needed to take the shots. See scripts/screenshots.sh.
 #
 # Trigger: manual, or a push to main that touches the app or the screenshot
 # setup. A pull request takes the shots and uploads them as an artifact without
@@ -18,14 +18,14 @@ on:
       - 'prherd.py'
       - 'assets/**'
       - 'scripts/screenshots.sh'
-      - 'scripts/demo-gh/**'
+      - 'scripts/demo-api/**'
       - '.github/workflows/screenshots.yml'
   pull_request:
     paths:
       - 'prherd.py'
       - 'assets/**'
       - 'scripts/screenshots.sh'
-      - 'scripts/demo-gh/**'
+      - 'scripts/demo-api/**'
       - '.github/workflows/screenshots.yml'
 
 concurrency:

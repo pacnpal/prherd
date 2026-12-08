@@ -168,6 +168,20 @@ To sign it later, add a step before **Package (Windows)** that signs
 `dist\prherd\prherd.exe` with your provider's tool, such as Azure Trusted Signing's
 action or `signtool` with a token.
 
+## Signing in to GitHub
+
+Every build signs in through the same GitHub OAuth app, whose client ID is `CLIENT_ID` in
+`prherd.py`. A client ID isn't a secret, and the device flow prherd uses has no client
+secret, so nothing about it goes in the workflow's secrets. The app needs **Enable Device
+Flow** checked in its settings on GitHub (Settings → Developer settings → OAuth Apps). If it's
+ever unchecked, sign-in fails with "prherd's GitHub app can't sign in this way right now" and
+people have to paste a token.
+
+The packaged apps carry their own OpenSSL, which looks for CA certificates where the build
+machine kept them. On macOS and on other Linux distributions that's nowhere, so `tls()` in
+`prherd.py` loads the system's roots from the usual places instead. If a release can't reach
+GitHub at all on some system, check that first.
+
 ## Release notes
 
 [`pacnpal/free-ai-release-notes`](https://github.com/marketplace/actions/free-ai-release-notes)

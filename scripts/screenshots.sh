@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Take the README's screenshots of the real prherd window, populated with demo
-# data from scripts/demo-gh/gh instead of GitHub.
+# data from scripts/demo-api/server.py, a stand-in for GitHub's API on this machine.
 #
 # Used by .github/workflows/screenshots.yml on Ubuntu. Also runnable on any Linux
 # box with: python3-tk xvfb xdotool imagemagick
@@ -18,13 +18,13 @@ WORK="$(mktemp -d)"
 mkdir -p "$OUT"
 
 export XDG_CONFIG_HOME="$WORK/config"
-export DEMO_GH_LOG="$WORK/gh.log"
-export PATH="$PWD/scripts/demo-gh:$PATH"
+export DEMO_API_LOG="$WORK/api.log"
+export GH_TOKEN=demo  # the stand-in takes any token; this one never leaves the machine
 export DISPLAY="$DISPLAY_NUM"
 mkdir -p "$XDG_CONFIG_HOME"
-: > "$DEMO_GH_LOG"
+: > "$DEMO_API_LOG"
 
-# Saved repos skip `gh repo view`; an hour's interval means only the startup poll runs.
+# Saved repos aren't looked up again; an hour's interval means only the startup poll runs.
 cat > "$XDG_CONFIG_HOME/prherd.json" <<'JSON'
 {
   "repos": ["github.com/octo-org/storefront", "github.com/octo-org/api", "github.com/octo-org/docs"],
@@ -37,6 +37,7 @@ JSON
 
 cleanup() {
   [ -n "${APP_PID:-}" ] && kill "$APP_PID" 2>/dev/null || true
+  [ -n "${API_PID:-}" ] && kill "$API_PID" 2>/dev/null || true
   [ -n "${XVFB_PID:-}" ] && kill "$XVFB_PID" 2>/dev/null || true
   rm -rf "$WORK"
 }
@@ -48,24 +49,31 @@ XVFB_PID=$!
 for _ in $(seq 1 50); do xdpyinfo >/dev/null 2>&1 && break; sleep 0.1; done
 xdpyinfo >/dev/null 2>&1 || { echo "Xvfb never came up" >&2; cat "$WORK/xvfb.log" >&2; exit 1; }
 
-echo "==> Launching prherd against the demo gh"
+echo "==> Starting the demo API"
+python3 scripts/demo-api/server.py >"$WORK/api.url" 2>"$WORK/api.err" &
+API_PID=$!
+for _ in $(seq 1 50); do [ -s "$WORK/api.url" ] && break; sleep 0.1; done
+[ -s "$WORK/api.url" ] || { echo "the demo API never came up" >&2; cat "$WORK/api.err" >&2; exit 1; }
+export PRHERD_API_URL="$(cat "$WORK/api.url")"
+
+echo "==> Launching prherd against the demo API at $PRHERD_API_URL"
 python3 prherd.py >"$WORK/app.log" 2>&1 &
 APP_PID=$!
 
 echo "==> Waiting for the first poll to finish"
-# Done when every repo has been listed and gh has had no calls for two seconds.
+# Done when every repo has been listed and the API has had no requests for two seconds.
 repos=3
 for _ in $(seq 1 120); do
   kill -0 "$APP_PID" 2>/dev/null || { echo "prherd exited:" >&2; cat "$WORK/app.log" >&2; exit 1; }
-  listed="$(grep -c '^pr list' "$DEMO_GH_LOG" || true)"
+  listed="$(grep -c '^graphql list' "$DEMO_API_LOG" || true)"
   if [ "$listed" -ge "$repos" ]; then
-    before="$(wc -l < "$DEMO_GH_LOG")"; sleep 2; after="$(wc -l < "$DEMO_GH_LOG")"
+    before="$(wc -l < "$DEMO_API_LOG")"; sleep 2; after="$(wc -l < "$DEMO_API_LOG")"
     [ "$before" = "$after" ] && break
   else
     sleep 0.5
   fi
 done
-[ "$(grep -c '^pr list' "$DEMO_GH_LOG" || true)" -ge "$repos" ] || { echo "polling never finished" >&2; exit 1; }
+[ "$(grep -c '^graphql list' "$DEMO_API_LOG" || true)" -ge "$repos" ] || { echo "polling never finished" >&2; exit 1; }
 sleep 1  # the window drains its queue every 200 ms
 
 wid="$(xdotool search --sync --onlyvisible --name '^prherd$' | head -1)"
