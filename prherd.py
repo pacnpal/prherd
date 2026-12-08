@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import zlib
 
 # The release workflow writes the version from its trigger here before building.
@@ -678,6 +679,29 @@ def matches(pr, v, view, query):
     return (shown is None or v in shown) and all(word in text.lower() for word in query.lower().split())
 
 
+def reorder(repos, inactive, chosen, to):
+    """repos with the chosen ones moved within their group, which is the active repos or the inactive ones, as the
+    sidebar lists them. The chosen keep their order among themselves, and the other group's repos keep their places.
+
+    to is "up" or "down" (each chosen repo a place, unless another chosen one is in the way), "top", "bottom", or an
+    index into the group as it is without the chosen. All the chosen have to be in one group."""
+    idle = chosen[0] in inactive
+    group = [repo for repo in repos if (repo in inactive) == idle]
+    rest = [repo for repo in group if repo not in chosen]
+    picked = [repo for repo in group if repo in chosen]
+    if to in ("up", "down"):
+        new = group[::-1] if to == "down" else list(group)  # down is up, read from the bottom
+        for at in range(1, len(new)):
+            if new[at] in chosen and new[at - 1] not in chosen:
+                new[at - 1], new[at] = new[at], new[at - 1]
+        new = new[::-1] if to == "down" else new
+    else:
+        at = {"top": 0, "bottom": len(rest)}.get(to, to)
+        new = rest[:at] + picked + rest[at:]
+    slots = iter(new)  # back into the places the group had in the whole list
+    return [next(slots) if (repo in inactive) == idle else repo for repo in repos]
+
+
 def kind_of(msg):
     """What a log line is about, which picks its color in the activity log: one of KINDS, or "info"."""
     low = msg.lower()
@@ -814,19 +838,41 @@ ICONS = {
     "x": ((6, 6, 18, 18), (18, 6, 6, 18)),
     "down": ((6, 9, 12, 15, 18, 9),),
     "right": ((9, 6, 15, 12, 9, 18),),
+    "grip": tuple((x, y, x, y) for x in (9, 15) for y in (6, 12, 18)),  # a drag handle: two columns of dots
 }
 
 
+PORTAL = ("call", "--session", "--dest", "org.freedesktop.portal.Desktop", "--object-path",
+          "/org/freedesktop/portal/desktop", "--method", "org.freedesktop.portal.Settings.Read",
+          "org.freedesktop.appearance", "color-scheme")  # gdbus's question to the desktop: 1 is dark, 0 or 2 not
+
+
 def system_dark(root):
-    """Whether macOS is in dark mode. Always False elsewhere."""
+    """Whether the system is set to dark: macOS's appearance, Windows's app mode, or on Linux the color scheme the
+    freedesktop settings portal reports (GNOME 42+, KDE Plasma and others). False where it can't say."""
     from tkinter import TclError
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+                return winreg.QueryValueEx(key, "AppsUseLightTheme")[0] == 0
+        except OSError:  # no such value before Windows 10 1809
+            return False
+    if sys.platform != "darwin":
+        gdbus = shutil.which("gdbus")
+        if not gdbus:
+            return False
+        try:  # ponytail: asked on the Tk thread once a poll; it answers in milliseconds, and gives up after 2s
+            r = subprocess.run([gdbus, *PORTAL], capture_output=True, text=True, timeout=2, close_fds=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return "uint32 1" in r.stdout
     root.update_idletasks()  # Tk can't read a window's appearance before it exists
     try:  # Tk 8.6.10+; reports the window's appearance, which follows the system while it's "auto"
         return bool(int(root.tk.call("::tk::unsupported::MacWindowStyle", "isdark", root._w)))
     except (TclError, ValueError):
         pass
-    if sys.platform != "darwin":
-        return False
     try:  # the key only exists in dark mode
         r = subprocess.run(["/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle"],
                            capture_output=True, text=True, timeout=5, close_fds=False)
@@ -1009,7 +1055,7 @@ def theme(root, dark, appearance="system"):
     bare = [("focus", p["field"])]
     s.configure("Search.TEntry", padding=(2, 3), bordercolor=p["field"], lightcolor=p["field"], darkcolor=p["field"])
     s.map("Search.TEntry", bordercolor=bare, lightcolor=bare)
-    s.configure("Hint.Field.TLabel", foreground=p["faint"])
+    s.configure("Hint.Field.TLabel", foreground=p["muted"])  # faint is 2.7:1, short of the 4.5:1 text needs
     # Auto-merge's switch: the checkbutton's image is the switch, so its own indicator is left out.
     s.layout("Switch.TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
         ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
@@ -1019,7 +1065,10 @@ def theme(root, dark, appearance="system"):
     button("Link.TButton", p["hover"], p["link"], p["hover"], p["side-on"], font=f["bold"], padding=(8, 2))
     # Sidebar rows light up under the pointer (active) and while chosen (selected).
     lit = [("selected", p["side-on"]), ("active", p["side-hover"])]
-    s.map("Row.Side.TFrame", background=lit)
+    # A row takes the keyboard focus, and shows it with a ring: a border in its own background color otherwise.
+    s.configure("Row.Side.TFrame", relief="solid", borderwidth=1, bordercolor=p["side"])
+    s.map("Row.Side.TFrame", background=lit, bordercolor=[("focus", p["acc-dot"]), *lit])
+    s.configure("Drop.TFrame", background=p["acc-dot"])  # where a dragged repo would land
     s.map("Row.Side.TLabel", background=lit)
     s.map("Name.Row.Side.TLabel", font=[("selected", f["bold"])])
     s.configure("Idle.Name.Row.Side.TLabel", foreground=p["muted"])  # an inactive repo's name
@@ -1052,6 +1101,8 @@ def theme(root, dark, appearance="system"):
     s.configure("Mono.Group.TLabel", font=f["mono"])
     s.configure("Code.Group.TLabel", background=p["hover"], font=f["mono"], padding=(6, 2))
     s.configure("Tile.Group.TLabel", foreground="#FFFFFF", font=f["caps"])
+    s.configure("Row.Group.TFrame", relief="solid", borderwidth=1, bordercolor=p["chk"])  # a repo's: as a sidebar row
+    s.map("Row.Group.TFrame", bordercolor=[("focus", p["acc-dot"])])
     s.configure("Group.Switch.TCheckbutton", background=p["chk"], padding=0)
     s.map("Group.Switch.TCheckbutton", background=[("active", p["chk"])])
     button("Group.TButton", p["chk"], p["muted"], p["chk"], p["hover"], padding=5)
@@ -1081,6 +1132,10 @@ def theme(root, dark, appearance="system"):
         ("Radiobutton.focus", {"side": "left", "sticky": "w", "children": [
             ("Radiobutton.label", {"sticky": "nswe"})]})]})])
     s.configure("Pick.TRadiobutton", background=p["chk"], font=f["bold"], padding=0, space=12)
+    # An appearance's name under its preview: a radio button with no dot, so the keyboard can choose it too.
+    s.layout("Choice.TRadiobutton", s.layout("Pick.TRadiobutton"))
+    s.configure("Choice.TRadiobutton", background=p["win"], padding=(4, 1))
+    s.map("Choice.TRadiobutton", background=[("active", p["win"])], font=[("selected", f["bold"])])
     s.map("Pick.TRadiobutton", background=[("selected", p["acc-bg"]), ("active", p["chk"])])
     # The first run: a large heading and a taller field on the window, the checks and the explainer on the side.
     s.configure("Hero.TLabel", font=f["hero"])
@@ -1183,6 +1238,127 @@ def scroller(app, parent):
     return canvas, inner
 
 
+def seen(canvas, inner, widget):
+    """Scroll canvas, if it has to, so widget (somewhere in inner, the frame it scrolls) is in view: the keyboard's
+    focus mustn't be on a row nobody can see."""
+    top, view = widget.winfo_rooty() - inner.winfo_rooty(), canvas.canvasy(0)
+    if inner.winfo_height() > canvas.winfo_height() and not (
+            view <= top <= view + canvas.winfo_height() - widget.winfo_height()):
+        canvas.yview_moveto(max(0, top - canvas.winfo_height() // 3) / inner.winfo_height())
+
+
+class Drag:
+    """Moving a repo's row with the pointer, in the sidebar's list or the settings window's.
+
+    A press on one of the row's grips and a move of a few pixels picks it up. A line across its group shows where it
+    would land, and near the top or bottom of the canvas the list scrolls. Letting go drops it there. Escape puts it
+    back. Each of those is said through App.announce(), as a move by keys is.
+    """
+
+    SLOP = 5  # pixels the pointer moves before a press is a drag, not a click
+    EDGE = 28  # how near the canvas's top or bottom the pointer scrolls it
+
+    def __init__(self, app, canvas, rows):
+        """rows() is the list's repo -> row, as it is now."""
+        self.app, self.canvas, self.rows = app, canvas, rows
+        self.held = None  # (repo, where the press was) from the press to the release
+        self.lifted = False  # whether that press became a drag
+        self.to, self.y, self.timer = None, 0, None  # where it would land, the pointer's height, the scroll's after()
+        self.lines = {}  # a group's frame -> its drop line
+
+    def grip(self, repo, focus, grips, click=None):
+        """Let grips (widgets of repo's row) drag it. focus takes the focus on a press, so Escape reaches it, and a
+        press that never moves far enough is click()."""
+        for widget in grips:
+            widget.bind("<ButtonPress-1>", lambda event: self.press(event, repo, focus), add="+")
+            widget.bind("<B1-Motion>", self.motion, add="+")
+            widget.bind("<ButtonRelease-1>", lambda _: self.release(click), add="+")
+        focus.bind("<Escape>", lambda _: self.cancel(), add="+")
+
+    def group(self, repo):
+        """repo's group in the list, as rows, and repo's place in it."""
+        group = self.app.group_of(repo)
+        return [self.rows()[r] for r in group if r in self.rows()], group.index(repo)
+
+    def press(self, event, repo, focus):
+        self.held, self.lifted = (repo, event.y_root), False
+        focus.focus_set()
+
+    def motion(self, event):
+        if not self.held or not self.lifted and abs(event.y_root - self.held[1]) < self.SLOP:
+            return
+        repo = self.held[0]
+        if not self.lifted:
+            self.lifted, self.to = True, None
+            self.canvas.winfo_toplevel().configure(cursor="fleur")
+            self.app.announce(f"Picked up {short(repo)}, {self.app.place(repo)}. Escape puts it back.")
+        self.y = event.y_root
+        self.aim()
+        self.scroll()
+
+    def aim(self):
+        """Put the drop line where the pointer is, between two rows of the dragged one's group."""
+        repo = self.held[0]
+        rows, at = self.group(repo)
+        others = rows[:at] + rows[at + 1:]
+        to = sum(row.winfo_rooty() + row.winfo_height() / 2 < self.y for row in others)
+        if not others:
+            return
+        frame = others[0].master
+        line = self.lines.get(frame)
+        if not line:
+            line = self.lines[frame] = ttk.Frame(frame, style="Drop.TFrame", height=2)
+        y = others[to].winfo_y() if to < len(others) else others[-1].winfo_y() + others[-1].winfo_height()
+        line.place(x=0, y=max(0, y - 1), relwidth=1, height=2)
+        line.lift()
+        if to != self.to:
+            self.to = to
+            self.app.announce(f"{short(repo)}: position {to + 1} of {len(rows)}.")
+
+    def scroll(self):
+        """While the pointer is near the canvas's top or bottom edge, scroll that way, aiming again as it goes."""
+        top = self.canvas.winfo_rooty()
+        way = -1 if self.y < top + self.EDGE else 1 if self.y > top + self.canvas.winfo_height() - self.EDGE else 0
+        if self.timer:
+            self.canvas.after_cancel(self.timer)
+            self.timer = None
+        if way and self.lifted:
+            self.canvas.yview_scroll(way, "units")
+            self.aim()
+            self.timer = self.canvas.after(60, self.scroll)
+
+    def stop(self):
+        """Take the line and the drag cursor away."""
+        self.lifted = False
+        if self.timer:
+            self.canvas.after_cancel(self.timer)
+            self.timer = None
+        for line in self.lines.values():
+            line.place_forget()
+        self.canvas.winfo_toplevel().configure(cursor="")
+
+    def release(self, click):
+        held, lifted, self.held = self.held, self.lifted, None
+        if not held:  # Escape already put it back
+            return
+        if not lifted:
+            return click() if click else None
+        self.stop()
+        repo = held[0]
+        if self.to is None or self.to == self.group(repo)[1]:
+            return self.app.announce(f"Dropped {short(repo)} where it was, {self.app.place(repo)}.")
+        self.app.move([repo], self.to)
+
+    def cancel(self):
+        """Escape: put a dragged row back where it was. Escape does nothing else then, such as close the window."""
+        if not (self.held and self.lifted):
+            return None
+        repo, self.held = self.held[0], None
+        self.stop()
+        self.app.announce(f"Cancelled. {short(repo)} is back at {self.app.place(repo)}.")
+        return "break"
+
+
 class Detail:
     """The detail panel: a pane to the right of the table about the one selected PR, with the actions for it.
 
@@ -1226,7 +1402,7 @@ class Detail:
         # though only the icon shows.
         for text, icon, command in (("Close", "x", lambda: app.tree.selection_set(())),
                                     ("Open on GitHub", "external", lambda: app.open_in_browser(app.selected_prs()))):
-            ttk.Button(top, text=text, image=app.icon(icon, "text-3", 14), style="Icon.TButton", takefocus=False,
+            ttk.Button(top, text=text, image=app.icon(icon, "text-3", 14), style="Icon.TButton",
                        command=command).pack(side="right")
         self.repo = ttk.Label(top, style="Note.TLabel")
         self.repo.pack(side="left")
@@ -1501,8 +1677,11 @@ class MergeSheet:
                                         command=self.close)
         self.merge_button = ttk.Button(buttons, text="Merge now" if one else f"Merge {len(chosen)} now",
                                        style="Accent.TButton", command=self.confirm)
-        self.merge_button.pack(side="right")
-        self.cancel_button.pack(side="right", padx=(0, 8))
+        # Right to left as packed: Merge last on macOS and Linux, first on Windows. Cancel is the default on each.
+        last, first = ((self.cancel_button, self.merge_button) if sys.platform == "win32" else
+                       (self.merge_button, self.cancel_button))
+        last.pack(side="right")
+        first.pack(side="right", padx=(0, 8))
 
         app.painters.append(self.paint)
         app.retheme(force=True)
@@ -1749,6 +1928,7 @@ class App:
     # Right-click is Button-3, except on macOS Tk 8.6, which calls it Button-2. Control-click is a right-click only on
     # macOS: on Windows and Linux it adds a row to the selection.
     MENU_GESTURES = ("<Button-2>", "<Button-3>", *(("<Control-Button-1>",) if sys.platform == "darwin" else ()))
+    MOVES = (("Move up", "up"), ("Move down", "down"), ("Move to top", "top"), ("Move to bottom", "bottom"))
 
     def __init__(self, targets, mode, interval):
         global tk, ttk, messagebox  # imported here, not at the top: --headless runs where Tk isn't installed
@@ -1802,6 +1982,8 @@ class App:
         self.log_open = saved["log"]
         self.images = {}  # see image()
         self.painters = []  # see recolor()
+        self.history = []  # see undo(): (repos, inactive repos, what was done) from before each move or removal
+        self.unsay = None  # the after() that takes announce()'s line away
         self.mode_var = tk.StringVar(value=mode)
         self.interval_var = tk.IntVar(value=self.interval)
         self.merging = tk.BooleanVar(value=saved["merging"])
@@ -1824,10 +2006,14 @@ class App:
         self.content = ttk.Frame(self.main)  # holds the table; swap() shows another screen in its place
         self.content.pack(fill="both", expand=True)
         self.build_table()
+        self.log_box.lift()  # Tab goes in stacking order: the table, then the log under it, though the log came first
         self.detail = Detail(self, saved["detail"])
         self.build_menus()
         self.query.trace_add("write", lambda *_: self.render())
-        root.bind("<Command-k>" if sys.platform == "darwin" else "<Control-k>", lambda _: self.search.focus_set())
+        command = "Command" if sys.platform == "darwin" else "Control"
+        for key in "kf":  # ⌘K as before, and ⌘F, which is Find everywhere else
+            root.bind(f"<{command}-{key}>", lambda _: self.search.focus_set())
+        root.bind("<<Undo>>", self.undo)  # ⌘Z, Ctrl+Z
 
         for repo in saved["repos"]:
             self.bg(self.show, repo)  # already resolved; re-resolving offline would drop it from the next save
@@ -1836,6 +2022,10 @@ class App:
         self.bg(lambda: self.events.put(("account", whoami())))
         self.first_run = FirstRun(self, waiting=bool(saved["repos"] or targets))
         root.protocol("WM_DELETE_WINDOW", self.close)
+        # Quit from the app menu or the Dock. Else Tk just exits, and the window's size and panes since the last save
+        # are lost.
+        if root.tk.call("tk", "windowingsystem") == "aqua":
+            root.createcommand("::tk::mac::Quit", self.close)
         self.set_menubar(self.menubar)
         self.retheme()
         self.show_state()
@@ -1933,10 +2123,14 @@ class App:
         # The foot: the way into the settings, and who gh is signed in as once it has said (see show_account()).
         foot = ttk.Frame(side, style="Side.TFrame")
         foot.pack(side="bottom", fill="x")
-        ttk.Frame(foot, style="Line.TFrame", height=1).pack(fill="x", padx=10)
+        # What a move of a repo did, as a screen reader would say it: see announce(). Packed only while it says it.
+        self.said = ttk.Label(foot, style="Muted.Side.TLabel", justify="left")
+        self.said_rule = ttk.Frame(foot, style="Line.TFrame", height=1)
+        self.said_rule.pack(fill="x", padx=10)
         row = ttk.Frame(foot, style="Side.TFrame", padding=(18, 10, 10, 10))
         row.pack(fill="x")
-        ttk.Button(row, image=self.icon("sliders", "text-3", 15), style="Side.TButton", takefocus=False,
+        # Icon-only buttons keep a name as their text, as the detail panel's do: only the icon shows.
+        ttk.Button(row, text="Settings", image=self.icon("sliders", "text-3", 15), style="Side.TButton",
                    command=self.settings).pack(side="right")
         self.root.bind("<Command-comma>" if sys.platform == "darwin" else "<Control-comma>", self.settings)
         if self.root.tk.call("tk", "windowingsystem") == "aqua":  # the app menu's Settings… item
@@ -1952,7 +2146,8 @@ class App:
         # The views and repos scroll as one: there can be more repos than the window is tall.
         canvas = self.side_canvas = tk.Canvas(side, highlightthickness=0, borderwidth=0, yscrollincrement=16)
         canvas.pack(fill="both", expand=True)
-        inner = ttk.Frame(canvas, style="Side.TFrame", padding=(8, 14, 8, 8))
+        inner = self.side_inner = ttk.Frame(canvas, style="Side.TFrame", padding=(8, 14, 8, 8))
+        self.side_drag = Drag(self, canvas, lambda: self.repo_rows)
         held = canvas.create_window(0, 0, anchor="nw", window=inner)
         canvas.bind("<Configure>", lambda event: canvas.itemconfigure(held, width=event.width))
         inner.bind("<Configure>", lambda event: canvas.configure(scrollregion=(0, 0, event.width, event.height)))
@@ -1976,7 +2171,7 @@ class App:
         head = self.repo_head = ttk.Frame(inner, style="Side.TFrame")
         head.pack(fill="x", pady=(18, 4))
         ttk.Label(head, text="REPOSITORIES", style="Caps.Side.TLabel").pack(side="left", padx=8)
-        ttk.Button(head, image=self.icon("plus", "text-3", 14), style="Side.TButton", takefocus=False,
+        ttk.Button(head, text="Add repository", image=self.icon("plus", "text-3", 14), style="Side.TButton",
                    command=self.toggle_add).pack(side="right")
         self.new_repo = tk.StringVar()
         self.add_entry = ttk.Entry(inner, textvariable=self.new_repo)  # render() shows it: after +, or with no repos
@@ -1991,16 +2186,19 @@ class App:
         # while there are any.
         head = self.idle_head = ttk.Frame(inner, style="Side.TFrame")
         self.idle_fold = ttk.Button(head, text="INACTIVE", compound="left", style="Caps.Side.TButton",
-                                    takefocus=False, command=self.toggle_inactive)
+                                    command=self.toggle_inactive)
         self.idle_fold.pack(side="left", padx=(2, 0))
         self.idle_count = ttk.Label(head, style="Count.Row.Side.TLabel")
         self.idle_count.pack(side="right", padx=(8, 10))
         self.idle_list = ttk.Frame(inner, style="Side.TFrame")
 
-    def side_row(self, parent, image, text, sub=None, click=None, menu=None, name="Name"):
+    def side_row(self, parent, image, text, sub=None, click=None, menu=None, name="Name", repo=None):
         """A sidebar row: an icon, a name (over a smaller line, given sub) and a count. Its style lights it while
-        the pointer is over it, and while it's the one chosen (see lit()). name picks the name's style."""
-        row = ttk.Frame(parent, style="Row.Side.TFrame", padding=(8, 6 if sub is None else 4))
+        the pointer is over it, and while it's the one chosen (see lit()). name picks the name's style.
+
+        It takes the keyboard focus: Return or Space is a click, Up and Down go to the next row, and the menu key
+        opens menu. A repo's row drags to a new place (see Drag), and Alt+Up and Alt+Down move it (see move())."""
+        row = ttk.Frame(parent, style="Row.Side.TFrame", padding=(7, 5 if sub is None else 3), takefocus=1)
         row.pack(fill="x", pady=1)
         row.columnconfigure(1, weight=1)
         row.icon = ttk.Label(row, image=image, style="Row.Side.TLabel")
@@ -2021,10 +2219,59 @@ class App:
         for part in row.parts:
             part.bind("<Enter>", hover)
             part.bind("<Leave>", hover)
-            part.bind("<Button-1>", lambda _: click())
+            if not repo:  # a repo's row clicks on the release, once it's clear the press wasn't a drag
+                part.bind("<Button-1>", lambda _: click())
             for gesture in self.MENU_GESTURES if menu else ():
                 part.bind(gesture, menu)
+        if repo:
+            self.side_drag.grip(repo, row, row.parts, click)
+            self.bind_moves(row, lambda: [repo])
+        self.focusable(row, lambda: seen(self.side_canvas, self.side_inner, row))
+        for key in ("<Return>", "<KP_Enter>", "<space>"):
+            row.bind(key, lambda _: click())
+        row.bind("<Up>", lambda _: self.step(row, -1))
+        row.bind("<Down>", lambda _: self.step(row, 1))
+        if menu:
+            self.bind_menu_key(row, lambda: menu(self.under(row)))
         return row
+
+    def step(self, row, by):
+        """Up or Down from a sidebar row: the focus goes to the row above or below, through the views and repos."""
+        rows = [*self.view_rows.values(), *(self.repo_rows[repo] for repo in self.listed[0]),
+                *(self.repo_rows[repo] for repo in self.listed[1] if self.inactive_open)]
+        if row in rows and 0 <= rows.index(row) + by < len(rows):
+            rows[rows.index(row) + by].focus_set()
+        return "break"
+
+    # The keyboard's ways in, for the rows that take the focus.
+
+    @staticmethod
+    def focusable(widget, also=lambda: None):
+        """Show widget's focus ring (its style maps the focus state) while it has the focus, and also() then."""
+        widget.bind("<FocusIn>", lambda _: (widget.state(["focus"]), also()), add="+")
+        widget.bind("<FocusOut>", lambda _: widget.state(["!focus"]), add="+")
+
+    def bind_moves(self, widget, repos):
+        """Alt+Up and Alt+Down (Option on macOS) on widget move repos() a place up or down in their group."""
+        mods = ("Alt", "Option") if sys.platform == "darwin" else ("Alt",)
+        for key, to in (("Up", "up"), ("Down", "down")):
+            for mod in mods:
+                widget.bind(f"<{mod}-{key}>", lambda _, to=to: self.move(repos(), to) or "break")
+
+    @staticmethod
+    def bind_menu_key(widget, pop):
+        """The context menu key, and Shift+F10, call pop()."""
+        for key in ("<Shift-F10>", "<Key-Menu>", "<Key-App>"):  # Menu is the key's name on X11, App on Windows
+            try:
+                widget.bind(key, lambda _: pop() or "break")
+            except tk.TclError:  # a name this Tk doesn't know
+                pass
+
+    @staticmethod
+    def under(widget, y=None):
+        """Where a menu opened by key, not by the pointer, goes: under widget (or at y in it), as if clicked there."""
+        y = widget.winfo_height() if y is None else y
+        return types.SimpleNamespace(x=20, y=y, x_root=widget.winfo_rootx() + 20, y_root=widget.winfo_rooty() + y)
 
     @staticmethod
     def lit(row, on):
@@ -2063,7 +2310,7 @@ class App:
         selected: there, the rows under the pointer stay where they are."""
         bar = self.selection_bar = ttk.Frame(self.heading, style="Sel.TFrame", padding=(16, 0, 8, 0))
         self.selected = ttk.Label(bar, style="Bold.Sel.TLabel")
-        ttk.Button(bar, image=self.icon("x", "inv-fg", 14), style="Flat.Sel.TButton", takefocus=False,
+        ttk.Button(bar, text="Clear selection", image=self.icon("x", "inv-fg", 14), style="Flat.Sel.TButton",
                    command=lambda: self.tree.selection_set(())).pack(side="right")
         self.merge_button = ttk.Button(bar, text="Merge now…", style="Primary.Sel.TButton", command=self.merge_now)
         # Right to left, as they're packed. Don't merge and Allow merge are each shown only when they'd do something.
@@ -2125,9 +2372,21 @@ class App:
                   lambda event: self.open_in_browser(tree.selection()) if "#" in tree.identify_row(event.y) else None)
         for gesture in self.MENU_GESTURES:
             tree.bind(gesture, self.context_menu)
+        self.bind_menu_key(tree, self.menu_by_key)
+        # The usual keys: copy, select all, Return to open, Escape to clear. Return on a repo row keeps Treeview's
+        # own meaning, folding it. Alt+Up and Alt+Down move the selected repos' groups (see move()).
+        tree.bind("<<Copy>>", lambda _: self.copy_links(tree.selection()))
+        for key in ("<<SelectAll>>", *(() if sys.platform == "darwin" else ("<Control-a>",))):
+            tree.bind(key, lambda _: tree.selection_set([pr for repo in tree.get_children()
+                                                         for pr in tree.get_children(repo)]) or "break")
+        for key in ("<Return>", "<KP_Enter>"):
+            tree.bind(key, lambda _: self.open_in_browser(self.selected_prs()) or "break" if self.selected_prs()
+                      else None)
+        tree.bind("<Escape>", lambda _: tree.selection_set(()) if tree.selection() else None)
+        self.bind_moves(tree, lambda: [iid for iid in tree.selection() if "#" not in iid])
 
     def build_log(self):
-        box = ttk.Frame(self.main, style="Bar.TFrame")
+        box = self.log_box = ttk.Frame(self.main, style="Bar.TFrame")
         box.pack(side="bottom", fill="x")
         ttk.Frame(box, style="Line.TFrame", height=1).pack(fill="x")
         head = ttk.Frame(box, style="Bar.TFrame", padding=(10, 5, 16, 5))
@@ -2157,12 +2416,13 @@ class App:
         menu.add_command(label="Open in browser", command=lambda: self.open_in_browser(tree.selection()))
         menu.add_command(label="Copy link", command=lambda: self.copy_links(tree.selection()))
         menu.add_separator()
-        menu.add_command(label="Merge now…", command=self.merge_now)
         menu.add_command(label="Don't merge", command=lambda: self.set_dont_merge(True))
         menu.add_command(label="Allow merge", command=lambda: self.set_dont_merge(False))
         menu.add_separator()
         menu.add_command(label="Update branch", command=self.update_branches)
         menu.add_command(label="Request Codex review", command=self.ask_codex)
+        menu.add_separator()  # last and on its own: a merge can't be undone
+        menu.add_command(label="Merge now…", command=self.merge_now)
 
         self.menu_repos = []  # the repos the repo menu was opened on: the tree's selected ones, or one sidebar row's
         self.repo_menu = menu = tk.Menu(root, tearoff=False)
@@ -2170,8 +2430,12 @@ class App:
         menu.add_command(label="Copy link", command=lambda: self.copy_links(self.menu_repos))
         menu.add_command(label="Refresh", command=lambda: [self.bg(self.refresh, repo) for repo in self.menu_repos])
         menu.add_separator()
+        for label, to in self.MOVES:
+            menu.add_command(label=label, command=lambda to=to: self.move(self.menu_repos, to))
+        menu.add_separator()
         menu.add_command(label="Set inactive", command=lambda: self.set_active(self.menu_repos, False))
         menu.add_command(label="Set active", command=lambda: self.set_active(self.menu_repos, True))
+        menu.add_separator()
         menu.add_command(label="Remove repo", command=lambda: self.remove(self.menu_repos))
 
     # Small parts the builders share.
@@ -2282,7 +2546,7 @@ class App:
         search. Then the heading and the sidebar, which count what it found."""
         tree, query, now = self.tree, self.query.get(), time.time()
         filtering = self.view != "all" or self.only is not None or bool(query.split())
-        selected, top = tree.selection(), tree.yview()[0]
+        selected, top, focused = tree.selection(), tree.yview()[0], tree.focus()
         closed = {repo for repo in tree.get_children() if not tree.item(repo, "open")}
         tree.delete(*tree.get_children())
         self.prs, self.verdicts = {}, {}
@@ -2295,7 +2559,7 @@ class App:
             if filtering and not hits:
                 continue  # a filter lists what it found, not every repo it looked in
             count = (f"{len(hits)} of {len(rows)}" if filtering else f"{len(rows)} open" if repo in self.rows else
-                     "couldn't list its pull requests" if repo in self.failed else "")
+                     "couldn't list its pull requests" if repo in self.failed else "polling…")
             tree.insert("", "end", iid=repo, text=f"{short(repo)}  ·  {count}" if count else short(repo),
                         open=repo not in closed, tags=("repo",))
             for pr, v in hits:
@@ -2305,6 +2569,8 @@ class App:
                             values=row_values(pr, v, now), tags={"merge conflict": ("bad",), "?": ("err",)}.get(v, ()))
             shown += len(hits)
         tree.selection_set([iid for iid in selected if tree.exists(iid)])
+        if focused and tree.exists(focused):  # else the arrow keys start over from the top after every poll
+            tree.focus(focused)
         tree.yview_moveto(top)
         self.show_selection()
 
@@ -2315,6 +2581,8 @@ class App:
         idle = self.only in self.inactive  # the one repo picked is inactive: say so, and offer to watch it again
         self.subtitle.configure(text=(
             "No repositories yet" if not self.repos else "Inactive · not polled" if idle else
+            "Polling…" if not shown and any(repo not in self.rows and repo not in self.failed
+                                            for repo in self.watched()) else
             "No open pull requests" if not shown else
             f"{shown} open in {groups} repositor{'y' if groups == 1 else 'ies'}")
             + (f" · matching “{query.strip()}”" if query.split() else ""))
@@ -2341,24 +2609,27 @@ class App:
             row.count.configure(text=sum(listed is None or v in listed for v in scope))
             self.lit(row, key == self.view)
         active, idle = self.watched(), [repo for repo in self.repos if repo in self.inactive]
-        if self.listed != (active, idle):  # a repo came or went, or changed groups: make the rows afresh
-            for row in self.repo_rows.values():
+        if self.listed != (active, idle) and not self.resort(self.repo_rows, active, idle, self.repo_list,
+                                                                 self.idle_list):
+            for row in self.repo_rows.values():  # a repo came or went, or changed groups: make the rows afresh
                 row.destroy()
-            self.repo_rows, self.listed = {}, (active, idle)
+            self.repo_rows = {}
             for repo in active + idle:
                 owner, _, name = short(repo).rpartition("/")
                 self.repo_rows[repo] = self.side_row(
                     self.idle_list if repo in self.inactive else self.repo_list, self.dot("open-dot", 8), name,
                     sub=owner, click=lambda repo=repo: self.pick_repo(repo),
                     menu=lambda event, repo=repo: self.pop_repo_menu([repo], event),
-                    name="Idle.Name" if repo in self.inactive else "Name")
+                    name="Idle.Name" if repo in self.inactive else "Name", repo=repo)
+        self.listed = active, idle
         for repo, row in self.repo_rows.items():
             rows = self.rows.get(repo)
-            # Its health: grey until first polled, orange if the last poll failed, red if a PR needs attention.
-            # An inactive repo has none: a hollow ring.
-            health = ("err-dot" if repo in self.failed else "open-dot" if rows is None else
-                      "bad-dot" if any(v in VIEWS["attention"]["verdicts"] for _, v in rows) else "ok-dot")
-            row.icon.configure(image=self.ring("faint", 8) if repo in self.inactive else self.dot(health, 8))
+            # Its health, each a shape of its own and not just a color: a clock until first polled, a question if
+            # the last poll failed, a warning if a PR needs attention, else a tick. An inactive repo has none: paused.
+            health = (("help", "err-dot") if repo in self.failed else ("clock", "muted") if rows is None else
+                      ("alert", "bad-dot") if any(v in VIEWS["attention"]["verdicts"] for _, v in rows) else
+                      ("check", "ok-dot"))
+            row.icon.configure(image=self.icon(*(("pause", "muted") if repo in self.inactive else health), 12))
             row.count.configure(text="" if rows is None else len(rows))
             self.lit(row, repo == self.only)
         self.idle_head.pack_forget()
@@ -2373,6 +2644,19 @@ class App:
             self.add_entry.pack(fill="x", padx=8, pady=(0, 6), after=self.repo_head)
         else:
             self.add_entry.pack_forget()
+
+    @staticmethod
+    def resort(rows, active, idle, active_list, idle_list):
+        """Put rows (repo -> its row) in the order of active and idle without making them afresh, so a row being
+        dragged or with the focus keeps it. Only if they're the same repos in the same lists: else False."""
+        order = active + idle
+        if set(rows) != set(order) or any(rows[repo].master is not (idle_list if repo in idle else active_list)
+                                           for repo in order):
+            return False
+        for before, repo in zip(order, order[1:]):  # each list holds only its rows, so a chain of them is all of it
+            if rows[repo].master is rows[before].master:
+                rows[repo].pack_configure(after=rows[before])
+        return True
 
     def show_selection(self, _event=None):
         """Lay the selection bar over the heading while two or more PRs are selected, with the actions that apply.
@@ -2559,7 +2843,7 @@ class App:
             repo = resolve(target)
         except Exception as e:
             self.events.put(("tell", "unadded", target, e))
-            return self.log(f"can't add {target}: {e!r}")
+            return self.log(f"can't add {target}: {e}")
         self.show(repo, wake=True)  # asked for by name: if it's listed as inactive, it's watched again
 
     def epoch_of(self, repo):
@@ -2725,6 +3009,9 @@ class App:
             self.bg(self.add_repo, target)
 
     def remove(self, repos):
+        if gone := [repo for repo in repos if repo in self.repos]:  # Undo puts them back where they were
+            self.history.append((self.repos, set(self.inactive), f"removing {', '.join(map(short, gone))}"))
+        self.repos = list(self.repos)  # a copy: the history keeps the list as it was
         for repo in repos:
             if repo in self.repos:
                 self.repos.remove(repo)
@@ -2801,8 +3088,10 @@ class App:
             self.bg(lambda iid=iid, repo=repo, number=number: self.log(f"{iid}: {browse(repo, number)}"))
 
     def copy_links(self, iids):
-        self.root.clipboard_clear()
-        self.root.clipboard_append("\n".join(f"https://{iid.replace('#', '/pull/')}" for iid in iids))
+        if iids:
+            self.root.clipboard_clear()
+            self.root.clipboard_append("\n".join(f"https://{iid.replace('#', '/pull/')}" for iid in iids))
+            self.announce(f"Copied {len(iids)} link{'s' if len(iids) > 1 else ''}.")
 
     def context_menu(self, event):
         tree = self.tree
@@ -2820,13 +3109,99 @@ class App:
         self.pr_menu.tk_popup(event.x_root, event.y_root)
         return "break"  # else Control-click also toggles the row's selection
 
+    def menu_by_key(self):
+        """The menu key in the table: the context menu, for the row with the focus, as a right-click there."""
+        tree, row = self.tree, self.tree.focus() or next(iter(self.tree.selection()), "")
+        if row:
+            tree.see(row)
+            tree.update_idletasks()
+            _, y, _, height = tree.bbox(row) or (0, 0, 0, 0)
+            self.context_menu(self.under(tree, y + height // 2))
+
     def pop_repo_menu(self, repos, event):
         self.menu_repos = repos
         idle = [repo in self.inactive for repo in repos]  # each of the two is offered only when it'd do something
-        for label, on in (("Refresh", not all(idle)), ("Set inactive", not all(idle)), ("Set active", any(idle))):
+        # A move is offered when it would change something: not for repos in both groups, nor past the end.
+        moves = {label: len(set(idle)) == 1 and reorder(self.repos, self.inactive, repos, to) != self.repos
+                 for label, to in self.MOVES}
+        for label, on in (("Refresh", not all(idle)), ("Set inactive", not all(idle)), ("Set active", any(idle)),
+                          *moves.items()):
             self.repo_menu.entryconfigure(label, state="normal" if on else "disabled")
         self.repo_menu.tk_popup(event.x_root, event.y_root)
         return "break"
+
+    # Putting the repos in order.
+
+    def group_of(self, repo):
+        """The repos listed with repo: the active ones, or the inactive ones, in order."""
+        return [r for r in self.repos if (r in self.inactive) == (repo in self.inactive)]
+
+    def place(self, repo):
+        group = self.group_of(repo)
+        return f"position {group.index(repo) + 1} of {len(group)}"
+
+    def move(self, repos, to):
+        """Move repos within their group: "up", "down", "top", "bottom", or to an index in the group without them
+        (see reorder()). The order is the sidebar's, which a view or a search never changes, so a move from a table
+        that lists only some repos goes by it too. Saved, undoable, and said."""
+        repos = [repo for repo in repos if repo in self.repos]
+        if not repos or len({repo in self.inactive for repo in repos}) > 1:
+            return
+        order = reorder(self.repos, self.inactive, repos, to)
+        if order == self.repos:
+            return self.announce(f"{short(repos[0])} is already at {self.place(repos[0])}." if len(repos) == 1 else
+                                 "They can't go further that way.")
+        names = ", ".join(map(short, repos))
+        if self.arrange(order, f"moving {names}"):
+            said = "; ".join(f"{short(repo)} to {self.place(repo)}" for repo in repos)
+            self.announce(f"Moved {said}. {self.UNDO} undoes it.")
+
+    UNDO = "⌘Z" if sys.platform == "darwin" else "Ctrl+Z"
+
+    def arrange(self, order, what, inactive=None):
+        """Put the repos in order, and inactive (a set) as the inactive ones if given, then save that. If it can't
+        be saved, put back how it was and say why: an order on screen that the next launch won't have is worse than
+        none. Else remember how it was, for undo(), as what was done. Returns whether it was saved."""
+        before = self.repos, self.inactive
+        self.repos, self.inactive = order, self.inactive if inactive is None else inactive
+        self.render()
+        problem = self.save()
+        if problem:
+            self.repos, self.inactive = before
+            self.render()
+            self.announce(f"Couldn't save that, so nothing changed: {problem}")
+            return False
+        self.history.append((before[0], set(before[1]), what))
+        return True
+
+    def undo(self, _event=None):
+        """⌘Z or Ctrl+Z: undo the last move or removal of repos. A removed repo comes back in its place, inactive if
+        it was. Repos added since stay, at the end."""
+        if not self.history:
+            return self.announce("Nothing to undo.")
+        repos, inactive, what = self.history.pop()
+        back = [repo for repo in repos if repo not in self.repos]
+        order = [*repos, *(repo for repo in self.repos if repo not in repos)]
+        before = len(self.history)
+        if self.arrange(order, what, self.inactive | {repo for repo in back if repo in inactive}):
+            del self.history[before:]  # undoing isn't itself something to undo
+            for repo in back:
+                self.epochs[repo] = self.epochs.get(repo, 0) + 1
+                if repo not in self.inactive:
+                    self.bg(self.refresh, repo, self.epochs[repo])
+            self.announce(f"Undid {what}.")
+        else:
+            self.history.append((repos, inactive, what))  # still there to undo once it can be saved
+
+    def announce(self, text):
+        """Say what just happened to the repos' order, or a copy, under the sidebar's list and in the settings
+        window. Tk 8.6 can't reach a screen reader, so this is where one would be told. Gone after a while."""
+        self.said.configure(text=text, wraplength=max(120, self.sidebar.winfo_width() - 40))
+        self.said.pack(fill="x", padx=18, pady=(8, 8), before=self.said_rule)
+        if self.unsay:
+            self.root.after_cancel(self.unsay)
+        self.unsay = self.root.after(8000, lambda: (self.said.pack_forget(), self.tell("said", "")))
+        self.tell("said", text)
 
     # The menu bar item.
 
@@ -2880,6 +3255,7 @@ class App:
             self.root.after_idle(self.close)  # once drain() is done with the window
 
     def save(self):
+        """Write the settings file. Returns what went wrong, or "" if nothing did."""
         if self.sidebar.winfo_width() > 1:  # it's 1 until the window is drawn
             self.sidebar_width = min(max(self.sidebar.winfo_width(), SIDEBAR[0]), SIDEBAR[1])
         try:
@@ -2892,6 +3268,8 @@ class App:
                            "log": self.log_open, "notify": self.notify, "menubar": self.menubar})
         except OSError as e:
             self.log(f"can't save settings to {CONFIG}: {e}")
+            return str(e)
+        return ""
 
     def close(self):
         self.save()
@@ -3008,7 +3386,7 @@ class Settings:
         self.pane = tk.StringVar(value="general")
         for key, label, icon in self.PANES:
             ttk.Radiobutton(tabs, text=label, variable=self.pane, value=key, style="Tab.Toolbutton", compound="top",
-                            width=-11, takefocus=False, command=self.show_pane,
+                            width=-11, command=self.show_pane,
                             image=(app.icon(icon, "text-3", 20), "selected", app.icon(icon, "acc-fg", 20))
                             ).pack(side="left", padx=2)
 
@@ -3016,6 +3394,7 @@ class Settings:
         canvas = self.canvas = tk.Canvas(top, highlightthickness=0, borderwidth=0, yscrollincrement=16,
                                          width=self.WIDTH + 120, height=1)
         canvas.pack(fill="both", expand=True)
+        self.drag = Drag(app, canvas, lambda: self.repo_rows)
         bar = ttk.Scrollbar(canvas, orient="vertical", command=canvas.yview)
 
         def span(first, last):  # laid over the edge, so the column of cards stays put when it comes and goes
@@ -3048,6 +3427,7 @@ class Settings:
         top.protocol("WM_DELETE_WINDOW", self.close)
         for keys in ("<Escape>", "<Command-w>" if sys.platform == "darwin" else "<Control-w>"):
             top.bind(keys, lambda _: self.close())
+        top.bind("<<Undo>>", app.undo)
 
         top.minsize(self.WIDTH + 120, 240)
         top.geometry(f"+{root.winfo_rootx() + max(0, (root.winfo_width() - self.WIDTH - 120) // 2)}"
@@ -3082,6 +3462,8 @@ class Settings:
             self.show_repos()
         elif what == "unadded":
             self.repo_note.configure(text=f"Can't add {args[0]}: {args[1]}", style="Problem.TLabel")
+        elif what == "said":  # what a move did (see App.announce()), under the list it moved in
+            self.repo_note.configure(text=args[0] or self.REPO_NOTE, style="Fineprint.TLabel")
         elif what == "login":
             self.login.set(args[0])
 
@@ -3155,16 +3537,17 @@ class Settings:
         looks = ttk.Frame(self.section(pane, "Appearance"))
         looks.pack(fill="x")
         self.looks = {}  # appearance -> (its preview, its name)
+        self.look = tk.StringVar(value=app.appearance)  # the names are radio buttons, so Tab and Space choose too
         for at, (value, label) in enumerate(self.LOOKS):
             looks.columnconfigure(at, weight=1, uniform="looks")
             cell = ttk.Frame(looks)
             cell.grid(row=0, column=at)
             preview = tk.Canvas(cell, width=188, height=98, highlightthickness=0, borderwidth=0, cursor="hand2")
             preview.pack()
-            name = ttk.Label(cell, text=label, style="Choice.TLabel", cursor="hand2")
+            name = ttk.Radiobutton(cell, text=label, variable=self.look, value=value, style="Choice.TRadiobutton",
+                                   cursor="hand2", command=lambda value=value: self.pick_look(value))
             name.pack(pady=(6, 0))
-            for part in (preview, name):
-                part.bind("<Button-1>", lambda _, value=value: self.pick_look(value))
+            preview.bind("<Button-1>", lambda _, value=value: self.pick_look(value))
             self.looks[value] = preview, name
 
         polling = self.card(self.section(pane, "Polling"))
@@ -3195,9 +3578,9 @@ class Settings:
     def show_look(self):
         """Draw the three appearance previews, with a ring around the one in use."""
         p = self.app.palette
+        self.look.set(self.app.appearance)
         for value, (canvas, name) in self.looks.items():
             on = value == self.app.appearance
-            name.state(["selected" if on else "!selected"])
             canvas.delete("all")
             canvas.configure(background=p["win"])
             x0, y0, x1, y1 = 4, 4, int(canvas.cget("width")) - 4, int(canvas.cget("height")) - 4
@@ -3289,11 +3672,12 @@ class Settings:
         """The repo list as the App has it now: each repo's open PRs, and whether gh's account can merge there."""
         app = self.app
         active, idle = app.watched(), [repo for repo in app.repos if repo in app.inactive]
-        if self.listed != (active, idle):  # a repo came or went, or changed lists: make the rows afresh
-            for row in self.repo_rows.values():
-                row.destroy()
+        if self.listed != (active, idle):
+            if not app.resort(self.repo_rows, active, idle, self.repo_list, self.idle_list):
+                for row in self.repo_rows.values():  # a repo came or went, or changed lists: make the rows afresh
+                    row.destroy()
+                self.repo_rows = {repo: self.repo_row(repo) for repo in active + idle}
             self.listed = active, idle
-            self.repo_rows = {repo: self.repo_row(repo) for repo in active + idle}
             self.idle_box.pack(fill="x", pady=(0, 22)) if idle else self.idle_box.pack_forget()
             if self.repo_list.winfo_ismapped():
                 self.fit()
@@ -3339,26 +3723,38 @@ class Settings:
         row = ttk.Frame(self.idle_list if repo in app.inactive else self.repo_list, style="Group.TFrame")
         row.pack(fill="x")
         ttk.Frame(row, style="GroupRule.TFrame", height=1).pack(side="bottom", fill="x")
-        line = ttk.Frame(row, style="Group.TFrame", padding=(14, 9, 9, 9))
+        # The line takes the focus, for Alt+Up and Alt+Down and the menu key. Its grip drags it.
+        line = row.line = ttk.Frame(row, style="Row.Group.TFrame", padding=(5, 8, 8, 8), takefocus=1)
         line.pack(fill="x")
-        line.columnconfigure(1, weight=1)
+        line.columnconfigure(2, weight=1)
+        grip = ttk.Label(line, image=app.icon("grip", "muted", 14), style="Group.TLabel", cursor="fleur")
+        grip.grid(row=0, column=0, rowspan=2, padx=(0, 6))
         name = short(repo)
         tint = self.TINTS[zlib.crc32(name.encode()) % len(self.TINTS)]
         ttk.Label(line, text=name.rpartition("/")[2][:1].upper(), image=tile(app, tint, 26), compound="center",
-                  style="Tile.Group.TLabel").grid(row=0, column=0, rowspan=2, padx=(0, 12))
-        ttk.Label(line, text=name, style="Mono.Group.TLabel").grid(row=0, column=1, sticky="w")
+                  style="Tile.Group.TLabel").grid(row=0, column=1, rowspan=2, padx=(0, 12))
+        ttk.Label(line, text=name, style="Mono.Group.TLabel").grid(row=0, column=2, sticky="w")
         row.note = ttk.Label(line, style="Muted.Group.TLabel")
-        row.note.grid(row=1, column=1, sticky="w")
+        row.note.grid(row=1, column=2, sticky="w")
         row.badge = ttk.Label(line, compound="left")
         if repo not in app.inactive:
-            row.badge.grid(row=0, column=2, rowspan=2, padx=(12, 6))
+            row.badge.grid(row=0, column=3, rowspan=2, padx=(12, 6))
         row.on = tk.BooleanVar(value=repo not in app.inactive)  # its switch: on while the repo is watched
-        row.switch = ttk.Checkbutton(line, variable=row.on, style="Group.Switch.TCheckbutton", takefocus=False,
+        row.switch = ttk.Checkbutton(line, variable=row.on, style="Group.Switch.TCheckbutton",
                                      image=(app.switch(False), "selected", app.switch(True)),
                                      command=lambda: self.toggle(repo))
-        row.switch.grid(row=0, column=3, rowspan=2, padx=(6, 8))
-        ttk.Button(line, image=app.icon("trash", "muted", 14), style="Group.TButton", takefocus=False,
-                   command=lambda: self.trash(repo)).grid(row=0, column=4, rowspan=2)
+        row.switch.grid(row=0, column=4, rowspan=2, padx=(6, 8))
+        ttk.Button(line, text="Remove", image=app.icon("trash", "muted", 14), style="Group.TButton",
+                   command=lambda: self.trash(repo)).grid(row=0, column=5, rowspan=2)
+        app.focusable(line, lambda: seen(self.canvas, self.column, line))
+        self.drag.grip(repo, line, (grip,))
+        app.bind_moves(line, lambda: [repo])
+        menu = lambda event: app.pop_repo_menu([repo], event)
+        app.bind_menu_key(line, lambda: menu(app.under(line)))
+        for part in (line, *line.winfo_children()):
+            for gesture in app.MENU_GESTURES:
+                if not isinstance(part, ttk.Checkbutton):
+                    part.bind(gesture, menu)
         return row
 
     def build_merging(self, pane):
@@ -3616,7 +4012,7 @@ class FirstRun:
         head = ttk.Frame(aside, style="Side.TFrame")
         head.pack(fill="x", pady=(0, 6))
         ttk.Label(head, text="SETUP", style="Caps.Side.TLabel").pack(side="left")
-        ttk.Button(head, text="Re-check", style="Link.Side.TButton", takefocus=False, command=self.check).pack(
+        ttk.Button(head, text="Re-check", style="Link.Side.TButton", command=self.check).pack(
             side="right")
         self.checks = [self.check_row(aside, title) for title in self.CHECKS]
         for row in self.checks:

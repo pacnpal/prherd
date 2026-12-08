@@ -613,8 +613,15 @@ class Test(unittest.TestCase):
             with mock.patch.object(ca.sys, "platform", "darwin"), \
                     mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, out, "")):
                 self.assertIs(ca.system_dark(Root()), dark)
-        with mock.patch.object(ca.sys, "platform", "linux"), mock.patch("subprocess.run") as run:
-            self.assertFalse(ca.system_dark(Root()))
+        # Linux asks the freedesktop settings portal, through gdbus: 1 is dark, 0 (no preference) and 2 are light.
+        for out, dark in (("(<<uint32 1>>,)\n", True), ("(<<uint32 0>>,)\n", False), ("", False)):
+            with mock.patch.object(ca.sys, "platform", "linux"), mock.patch.object(ca.shutil, "which", return_value="gdbus"), \
+                    mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, out, "")) as run:
+                self.assertIs(ca.system_dark(Root()), dark)
+            self.assertEqual(run.call_args.args[0], ["gdbus", *ca.PORTAL])
+        with mock.patch.object(ca.sys, "platform", "linux"), mock.patch.object(ca.shutil, "which", return_value=None), \
+                mock.patch("subprocess.run") as run:
+            self.assertFalse(ca.system_dark(Root()))  # no gdbus: light, without asking
         run.assert_not_called()
 
     def test_merge_mode_is_asked_at_merge_time(self):
@@ -1682,8 +1689,9 @@ class Test(unittest.TestCase):
             self.assertTrue(app.selection_bar.winfo_ismapped())
             self.assertEqual(app.selected.cget("text"), "2 selected")
             offered = {text for text, button in buttons.items() if button.master is app.selection_bar
-                       and button.winfo_ismapped()}  # with "": the button that clears the selection has no text
-            self.assertEqual(offered, {"Request Codex review", "Don't merge", "Update branch", "Merge now…", ""})
+                       and button.winfo_ismapped()}  # the icon that clears the selection keeps its name as text
+            self.assertEqual(offered, {"Request Codex review", "Don't merge", "Update branch", "Merge now…",
+                                       "Clear selection"})
 
         self.window(FakeGh(reactions=THUMBS, more=[{"number": 8}]), check)
 
@@ -2249,6 +2257,243 @@ class Test(unittest.TestCase):
         with mock.patch.object(ca, "can_merge", asked):
             self.window(FakeGh(reactions=THUMBS), check)
 
+    def test_reorder_moves_within_a_group(self):
+        a, b, c, d, x = "h/o/a", "h/o/b", "h/o/c", "h/o/d", "h/o/x"
+        repos, idle = [a, x, b, c, d], {x}  # x is inactive: in a group of its own, it keeps its place
+        r = lambda chosen, to: ca.reorder(repos, idle, chosen, to)
+        self.assertEqual(r([b], "up"), [b, x, a, c, d])
+        self.assertEqual(r([a], "up"), repos)  # already first
+        self.assertEqual(r([a], "down"), [b, x, a, c, d])
+        self.assertEqual(r([d], "down"), repos)
+        self.assertEqual(r([c], "top"), [c, x, a, b, d])
+        self.assertEqual(r([a], "bottom"), [b, x, c, d, a])
+        self.assertEqual(r([d], 1), [a, x, d, b, c])  # an index into the group without it: a, b, c
+        self.assertEqual(r([a], 99), [b, x, c, d, a])
+        # Several: each goes a place unless another chosen one is in its way, or they go together in list order.
+        self.assertEqual(r([b, d], "up"), [b, x, a, d, c])
+        self.assertEqual(r([a, b], "up"), repos)
+        self.assertEqual(r([a, c], "down"), [b, x, a, d, c])
+        self.assertEqual(r([d, b], "top"), [b, x, d, a, c])
+        self.assertEqual(r([a, c], 1), [b, x, a, c, d])
+        self.assertEqual(ca.reorder(repos, idle, [x], "top"), repos)  # alone in its group
+
+    def reorder_window(self, check):
+        """window() watching three repos, a, b and REPO in that order, each polled once."""
+        def ready(root, tree, buttons, wait_for):
+            wait_for("Thumbs up")
+            self.until(root, lambda: {A, B, REPO} <= set(root.app.rows), "polled every repo")
+            root.update()
+            check(root, root.app, tree)
+
+        A, B = "github.com/octo/a", "github.com/octo/b"
+        with tempfile.TemporaryDirectory() as d:
+            config = f"{d}/s.json"
+            pathlib.Path(config).write_text(json.dumps({"repos": [A, B]}))
+            self.window(FakeGh(reactions=THUMBS), ready, config=config)
+
+    def order(self, app, tree):
+        """The repos' order as saved, and as the sidebar and the table show it. All three are always the same."""
+        rows = {str(row): repo for repo, row in app.repo_rows.items()}
+        shown = [rows[str(w)] for w in app.repo_list.pack_slaves()]
+        saved = self.saved()["repos"]
+        self.assertEqual((app.repos, saved, shown, list(tree.get_children())), (app.repos,) * 4)
+        return [ca.short(repo).split("/")[1] for repo in app.repos]
+
+    def test_window_reorders_repos_by_keys_and_menu_and_undoes(self):
+        import tkinter as tk
+        A, B = "github.com/octo/a", "github.com/octo/b"
+
+        def check(root, app, tree):
+            said = lambda: app.said.cget("text")
+            self.assertEqual(self.order(app, tree), ["a", "b", "direct-repo"])
+
+            # Alt+Down on a's row in the sidebar: one place down, said, saved, and the row keeps the focus.
+            row = app.repo_rows[A]
+            row.focus_force()
+            root.update()
+            row.event_generate("<Alt-Down>")
+            root.update()
+            self.assertEqual(self.order(app, tree), ["b", "a", "direct-repo"])
+            self.assertEqual(said(), f"Moved octo/a to position 2 of 3. {ca.App.UNDO} undoes it.")
+            self.assertIs(root.focus_get(), app.repo_rows[A])
+            row.event_generate("<Alt-Down>")
+            row.event_generate("<Alt-Down>")  # already last
+            self.assertEqual(self.order(app, tree), ["b", "direct-repo", "a"])
+            self.assertEqual(said(), "octo/a is already at position 3 of 3.")
+
+            # Undo, twice, with the platform's key: back as it was, and nothing more to undo.
+            for _ in range(2):
+                row.event_generate("<<Undo>>")
+            self.assertEqual(self.order(app, tree), ["a", "b", "direct-repo"])
+            self.assertEqual(said(), "Undid moving octo/a.")
+            row.event_generate("<<Undo>>")
+            self.assertEqual(said(), "Nothing to undo.")
+
+            # The repo menu offers the moves that would change something, and they do.
+            app.menu_repos = [REPO]
+            with mock.patch.object(tk.Menu, "tk_popup", autospec=True):
+                app.pop_repo_menu([REPO], mock.Mock(x_root=0, y_root=0))
+            states = {label: app.repo_menu.entrycget(label, "state") for label, _ in app.MOVES}
+            self.assertEqual(states, {"Move up": "normal", "Move down": "disabled", "Move to top": "normal",
+                                      "Move to bottom": "disabled"})
+            app.repo_menu.invoke("Move to top")
+            self.assertEqual(self.order(app, tree), ["direct-repo", "a", "b"])
+
+            # In the table, Alt+Up moves every selected repo, and the selection stays.
+            tree.selection_set([A, B])
+            tree.focus_force()
+            root.update()
+            tree.event_generate("<Alt-Up>")
+            self.assertEqual(self.order(app, tree), ["a", "b", "direct-repo"])
+            self.assertEqual(tree.selection(), (A, B))
+            self.assertEqual(said(),
+                             f"Moved octo/a to position 1 of 3; octo/b to position 2 of 3. {ca.App.UNDO} undoes it.")
+
+            # With the table filtered a move still goes by the whole list, as the sidebar shows it: no surprises
+            # when the filter's cleared.
+            app.pick_view("held")
+            self.assertEqual(tree.get_children(), ())
+            app.move([B], "top")
+            app.pick_view("all")
+            self.assertEqual(self.order(app, tree), ["b", "a", "direct-repo"])
+
+            # A removal is undone too: back in its place, and polled again.
+            app.set_active([A], False)
+            app.remove([A])
+            self.assertEqual(self.order(app, tree), ["b", "direct-repo"])
+            tree.event_generate("<<Undo>>")  # a's row went with it
+            self.assertEqual((app.repos, app.inactive, self.saved()["inactive"]), ([B, A, REPO], {A}, [A]))
+            self.assertEqual(said(), "Undid removing octo/a.")
+
+            # If the order can't be saved, nothing changes, and it says why.
+            app.set_active([A], True)
+            self.until(root, lambda: A in app.rows, "polled a again")
+            undoable = len(app.history)
+            with mock.patch.object(ca, "save_settings", side_effect=OSError("disk full")):
+                app.move([REPO], "top")
+            self.assertEqual(self.order(app, tree), ["b", "a", "direct-repo"])
+            self.assertEqual((said(), len(app.history)), ("Couldn't save that, so nothing changed: disk full",
+                                                          undoable))
+
+        self.reorder_window(check)
+
+    def test_window_reorders_repos_by_dragging(self):
+        def check(root, app, tree):
+            drag = app.side_drag
+            said = lambda: app.said.cget("text")
+            rows = lambda: [app.repo_rows[repo] for repo in app.repos]
+
+            def drag_to(row, y, then):
+                row.event_generate("<ButtonPress-1>", x=5, y=5, rootx=row.winfo_rootx() + 5,
+                                   rooty=row.winfo_rooty() + 5)
+                root.update()
+                for at in (row.winfo_rooty() + 12, y):  # past the slop, then to where it goes
+                    row.event_generate("<B1-Motion>", x=5, y=5, rootx=row.winfo_rootx() + 5, rooty=at)
+                    root.update()
+                then()
+                row.event_generate("<ButtonRelease-1>", x=5, y=5)
+                root.update()
+
+            # Picked up, aimed below the last row with a line there, and dropped: last, and saved.
+            a, b, last = rows()
+            line = lambda: drag.lines[app.repo_list].winfo_manager()
+            seen = []
+            drag_to(a, last.winfo_rooty() + last.winfo_height() - 2, lambda: seen.append((said(), line())))
+            self.assertEqual(seen, [("octo/a: position 3 of 3.", "place")])
+            self.assertEqual(self.order(app, tree), ["b", "direct-repo", "a"])
+            self.assertEqual(said(), f"Moved octo/a to position 3 of 3. {ca.App.UNDO} undoes it.")
+            self.assertEqual((line(), app.only), ("", None))  # the line's gone; a drag isn't a click
+
+            # Escape while dragging puts it back, and the release after does nothing: not even a click.
+            b, last, a = rows()
+            drag_to(b, last.winfo_rooty() + last.winfo_height() - 2, lambda: b.event_generate("<Escape>"))
+            self.assertEqual(self.order(app, tree), ["b", "direct-repo", "a"])
+            self.assertEqual((said(), line(), app.only), ("Cancelled. octo/b is back at position 1 of 3.", "", None))
+
+            # Near the canvas's edge the list scrolls.
+            with mock.patch.object(app.side_canvas, "yview_scroll") as scrolled:
+                edge = app.side_canvas.winfo_rooty() + app.side_canvas.winfo_height() - 2
+                drag_to(b, edge, lambda: None)
+            scrolled.assert_called_with(1, "units")
+            self.assertIsNone(drag.timer)
+
+            # A press and release where it started is the click it always was: the repo is picked.
+            b = app.repo_rows[app.repos[0]]
+            b.event_generate("<ButtonPress-1>", x=5, y=5, rootx=b.winfo_rootx() + 5, rooty=b.winfo_rooty() + 5)
+            b.event_generate("<ButtonRelease-1>", x=5, y=5)
+            self.assertEqual(app.only, app.repos[0])
+
+        self.reorder_window(check)
+
+    def test_window_and_settings_work_from_the_keyboard(self):
+        import tkinter as tk
+        from tkinter import ttk
+
+        def check(root, app, tree):
+            # Tab reaches the sidebar's rows, and the table comes before the log under it.
+            reached, at = [], app.search
+            for _ in range(80):
+                at = at.tk_focusNext()
+                if at in reached:
+                    break
+                reached.append(at)
+            names = [str(w) for w in reached]
+            self.assertIn(str(app.view_rows["ready"]), names)
+            self.assertIn(str(app.repo_rows[REPO]), names)
+            self.assertLess(names.index(str(tree)), names.index(str(app.disclosure)))
+
+            # A view's row: Return picks it, Down goes to the next row.
+            row = app.view_rows["ready"]
+            row.focus_force()
+            root.update()
+            self.assertIn("focus", row.state())  # its ring
+            row.event_generate("<Return>")
+            self.assertEqual(app.view, "ready")
+            row.event_generate("<Down>")
+            root.update()
+            self.assertIs(root.focus_get(), app.view_rows["reviewing"])
+            app.pick_view("all")
+
+            # The table keeps its focus row through a poll, and has the usual keys.
+            tree.focus_force()
+            tree.focus(ROW)
+            tree.selection_set(ROW)
+            app.render()
+            self.assertEqual(tree.focus(), ROW)
+            tree.event_generate("<<Copy>>")
+            self.assertEqual(root.clipboard_get(), "https://github.com/octo/direct-repo/pull/7")
+            with mock.patch.object(tk.Menu, "tk_popup", autospec=True) as popup:
+                tree.event_generate("<Shift-F10>")
+            self.assertIs(popup.call_args.args[0], app.pr_menu)
+            tree.event_generate("<Escape>")
+            self.assertEqual(tree.selection(), ())
+
+            # Settings: its tabs, a repo's line, switch and remove button all take the focus, and Alt+Up moves the
+            # line's repo there too, saying so under the list.
+            app.settings()
+            prefs = app.prefs
+            tabs = [w for w in self.kin(prefs.strip, ttk.Radiobutton)]
+            self.assertTrue(all(str(tab.cget("takefocus")) != "0" for tab in tabs))
+            tabs[1].invoke()
+            root.update()
+            line = prefs.repo_rows[REPO].line
+            for widget in (line, prefs.repo_rows[REPO].switch, *self.kin(line, ttk.Button)):
+                self.assertNotEqual(str(widget.cget("takefocus")), "0")
+            line.focus_force()
+            root.update()
+            line.event_generate("<Alt-Up>")
+            root.update()
+            self.assertEqual(self.order(app, tree), ["a", "direct-repo", "b"])
+            shown = {str(row): repo for repo, row in prefs.repo_rows.items()}
+            self.assertEqual([shown[str(w)] for w in prefs.repo_list.pack_slaves()], app.repos)
+            self.assertEqual(prefs.repo_note.cget("text"),
+                             f"Moved octo/direct-repo to position 2 of 3. {ca.App.UNDO} undoes it.")
+            # The appearance names are radio buttons now: Space chooses one.
+            prefs.looks["dark"][1].invoke()
+            self.assertEqual((app.appearance, prefs.look.get()), ("dark", "dark"))
+            prefs.close()
+
+        self.reorder_window(check)
 
 if __name__ == "__main__":
     unittest.main()
