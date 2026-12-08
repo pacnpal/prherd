@@ -276,27 +276,37 @@ jobs:
           NOTES_FILE: ${{ steps.notes.outputs.notes-file }}
           TITLE: ${{ steps.notes.outputs.title }}
         run: |-
-          f() { printf '`prherd-%s-%s`' "$VERSION" "$1"; }
+          # Each cell links straight to its file on this release. In a dry run the links lead nowhere,
+          # since nothing is published.
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
+          f() { printf '[prherd-%s-%s](%s/prherd-%s-%s)' "$VERSION" "$1" "$url" "$VERSION" "$1"; }
+          l() { printf '[%s](%s/prherd-%s-%s)' "$1" "$url" "$VERSION" "$2"; }
           { cat "$NOTES_FILE"; cat <<EOF
 
           ## Download
 
-          | Platform | Get |
+          | Platform | Download |
           | --- | --- |
-          | macOS, Apple silicon | $(f macos-arm64.dmg) |
+          | macOS, Apple silicon (M1 and later) | $(f macos-arm64.dmg) |
           | macOS, Intel | $(f macos-x64.dmg) |
-          | Windows, x64 | $(f windows-x64.zip) |
-          | Windows, ARM | $(f windows-arm64.zip) |
-          | Windows, 32-bit | $(f windows-x86.zip) |
-          | Debian, Ubuntu, Mint | $(f linux-x64.deb), or \`-linux-arm64.deb\` |
-          | Fedora, RHEL, Rocky, Alma, openSUSE | $(f linux-x64.rpm), or \`-linux-arm64.rpm\` |
-          | Arch, Manjaro | $(f linux-x64.pkg.tar.zst), or \`-linux-arm64.pkg.tar.zst\` |
-          | Any other Linux | $(f linux-x64.AppImage) or \`.tar.gz\`, and their \`-linux-arm64\` builds |
+          | Windows, x64 (most PCs, with an Intel or AMD processor) | $(f windows-x64.zip) |
+          | Windows, ARM (PCs with a Snapdragon processor) | $(f windows-arm64.zip) |
+          | Windows, 32-bit (32-bit Windows 10 only) | $(f windows-x86.zip) |
+          | Debian, Ubuntu, Mint, Pop!_OS | $(f linux-x64.deb), or $(l ARM linux-arm64.deb) |
+          | Fedora, RHEL, Rocky, Alma, openSUSE | $(f linux-x64.rpm), or $(l ARM linux-arm64.rpm) |
+          | Arch, Manjaro, EndeavourOS | $(f linux-x64.pkg.tar.zst), or $(l ARM linux-arm64.pkg.tar.zst) |
+          | Any other Linux | $(f linux-x64.AppImage) or $(l .tar.gz linux-x64.tar.gz). ARM: $(l AppImage linux-arm64.AppImage) or $(l .tar.gz linux-arm64.tar.gz) |
+
+          Not sure which one? On a Mac, Apple menu > About This Mac lists a **Chip** for Apple silicon
+          and a **Processor** for Intel. On Windows, Settings > System > About shows the **System type**:
+          x64-based or ARM-based. Windows 11 is always 64-bit, so the 32-bit build is only for 32-bit
+          Windows 10. On Linux, \`uname -m\` prints \`x86_64\` for the x64 builds (Intel and AMD) or
+          \`aarch64\` for the ARM ones, such as a Raspberry Pi 3, 4 or 5 running a 64-bit OS.
 
           prherd runs the [GitHub CLI](https://cli.github.com) (\`gh\` 2.48 or newer), signed in with merge
-          rights on the repos you watch. Checksums are in \`SHA256SUMS.txt\`. The Windows builds aren't
-          code-signed, so SmartScreen asks first: choose **More info**, then **Run anyway**. The Linux
-          builds need glibc 2.31 or newer (Debian 11, Ubuntu 20.04, RHEL 9 and later).
+          rights on the repos you watch. Checksums are in [SHA256SUMS.txt]($url/SHA256SUMS.txt). The
+          Windows builds aren't code-signed, so SmartScreen asks first: choose **More info**, then **Run
+          anyway**. The Linux builds need glibc 2.31 or newer (Debian 11, Ubuntu 20.04, RHEL 9 and later).
           EOF
           } > "$RUNNER_TEMP/notes.md"
           { echo "## $TITLE"; echo; cat "$RUNNER_TEMP/notes.md"; echo; echo '```'; ls -l out; echo '```'; } \
