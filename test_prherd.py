@@ -2530,7 +2530,7 @@ class Test(unittest.TestCase):
             app.signing.token.set("ghp_new")
             app.signing.go_button.invoke()
             self.until(root, lambda: "new.example/acme/tools" in app.repos, "added it once signed in")
-            app.events.put(("log", "still listening"))  # the window still handles what workers send
+            app.log("still listening")  # through drain(): the window still handles what workers send
             self.logged(root, "still listening")
 
         self.window(fake, check)
