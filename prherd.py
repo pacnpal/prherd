@@ -16,18 +16,24 @@ import argparse
 import base64
 import calendar
 import functools
+import http.client
 import json
 import math
 import os
 import queue
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import threading
 import time
 import types
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
 import zlib
 
 # The release workflow writes the version from its trigger here before building.
@@ -46,59 +52,619 @@ DONT_MERGE = "do-not-merge"
 MODES = (("Queue", ""), ("Force", "force"), ("Admin", "admin"))
 # The window's repos and controls, restored at launch.
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "prherd.json")
-# Where Homebrew (Apple silicon, then Intel) and gh's installers put gh. An app opened from
-# Finder gets launchd's PATH, /usr/bin:/bin:/usr/sbin:/sbin, which has none of them.
+# GitHub, through its REST and GraphQL APIs. Every request leaves through send().
+# prherd's OAuth App on github.com, signed in to with the device flow. A client ID names the app; it isn't a secret.
+CLIENT_ID = "Ov23liRLqizDKWw2J5wm"
+# repo: private repos, merging, comments, labels, check suites. workflow: Update branch on a fork's pull request
+# whose base changed files under .github/workflows, which GitHub refuses an OAuth token without it.
+SCOPES = ("repo", "workflow")
+TIMEOUT = 120  # seconds: a hung request would stall every repo
+RATE_WAIT = 60  # the longest a rate limit is waited out in place; a longer one fails the request instead
+# Where gh's installers put it, for importing its sign-in. An app opened from Finder gets launchd's PATH,
+# /usr/bin:/bin:/usr/sbin:/sbin, which has none of them.
 GH_FALLBACKS = ("/opt/homebrew/bin/gh", "/usr/local/bin/gh", r"C:\Program Files\GitHub CLI\gh.exe")
-# The packaged Windows app has no console, so each gh would flash one open without this.
+# The packaged Windows app has no console, so each command it runs would flash one open without this.
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # The window's icon: next to this file, or inside the bundle the release build makes.
 ICON = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "assets", "prherd.png")
 
 
-def find_gh():
-    """gh's absolute path: a relative PATH hit breaks under cwd. "gh" if it's nowhere, so the error names it."""
-    found = shutil.which("gh") or next((p for p in GH_FALLBACKS if os.access(p, os.X_OK)), None)
-    return os.path.abspath(found) if found else "gh"
+class GitHubError(RuntimeError):
+    """A request that failed, worded for the log. messages: GraphQL's own messages, without their paths."""
+
+    def __init__(self, text, messages=()):
+        super().__init__(text)
+        self.messages = list(messages)
 
 
-# A full path, no cwd and close_fds=False let subprocess use posix_spawn instead of fork: macOS libmalloc
-# prints "MallocStackLogging: can't turn off..." in every forked child of the Tk process.
-GH = find_gh()
+class Unauthorized(GitHubError):
+    """GitHub rejected the token, or there's none: the host needs signing in to."""
 
 
-def gh(*args, cwd=None):
+def local_api():
+    """$PRHERD_API_URL, a stand-in for GitHub that tests and screenshots point prherd at, if it's on this
+    machine. Anywhere else it's ignored, so a stray setting can't send a token off it."""
+    url = os.environ.get("PRHERD_API_URL", "").rstrip("/")
+    return url if urllib.parse.urlsplit(url).hostname in ("127.0.0.1", "localhost", "::1") else ""
+
+
+def endpoints(host):
+    """(REST base, GraphQL URL, OAuth base) for a host: github.com and GHE.com tenants have an api. subdomain,
+    GitHub Enterprise Server has /api under its own name."""
+    if local := local_api():
+        return local, f"{local}/graphql", local
+    if host == "github.com" or host.endswith(".ghe.com"):
+        return f"https://api.{host}", f"https://api.{host}/graphql", f"https://{host}"
+    return f"https://{host}/api/v3", f"https://{host}/api/graphql", f"https://{host}"
+
+
+class SameHostRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but don't carry the token to another host: urllib would."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+            new.remove_header("Authorization")
+        return new
+
+
+OPENER = urllib.request.build_opener(SameHostRedirects)
+
+
+def send(method, url, body=None, headers=None):
+    """The one place a request leaves prherd: (status, {lowercase header: value}, body bytes).
+    An HTTP error is a status, not an exception; only not getting an answer raises GitHubError."""
+    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
     try:
-        return subprocess.run([GH, *args], cwd=cwd, capture_output=True, text=True, timeout=120,
-                              close_fds=cwd is not None, creationflags=NO_WINDOW)
-    except subprocess.TimeoutExpired:  # a hung gh would stall every repo; fail like any gh error
-        return subprocess.CompletedProcess(args, 1, "", "gh timed out after 120s")
+        with OPENER.open(req, timeout=TIMEOUT) as r:
+            return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+    except urllib.error.HTTPError as e:
+        with e:
+            return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, e.read()
+    except (TimeoutError, socket.timeout):
+        raise GitHubError(f"GitHub didn't answer in {TIMEOUT}s") from None
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        reason = getattr(e, "reason", e)
+        raise GitHubError(f"can't reach {urllib.parse.urlsplit(url).hostname}: {reason}") from None
 
 
-def output(r):
-    return " ".join((r.stdout + r.stderr).split())
+HELD = {}  # host -> time.time() until which a rate limit holds every request to it
 
 
-def gh_json(*args):
-    r = gh(*args)
-    if r.returncode:
-        raise RuntimeError(output(r) or f"gh exited {r.returncode}")
-    return json.loads(r.stdout)
+def rate_limited(status, headers, raw):
+    """Seconds GitHub asks to wait before trying again, or None if this isn't a rate limit. As GitHub's docs say:
+    retry-after if it's given, else until x-ratelimit-reset once none remain, else a minute."""
+    if status not in (403, 429):
+        return None
+    if status == 403 and "retry-after" not in headers and headers.get("x-ratelimit-remaining") != "0" \
+            and b"rate limit" not in raw.lower():
+        return None  # a plain refusal: no permission
+    try:
+        if "retry-after" in headers:
+            return max(0, int(headers["retry-after"]))
+        if headers.get("x-ratelimit-remaining") == "0":
+            return max(0, int(headers["x-ratelimit-reset"]) - int(time.time()))
+    except (KeyError, ValueError):
+        pass
+    return 60
+
+
+def held(host):
+    """Fail at once while a long rate limit holds host: asking again would only extend it."""
+    until = HELD.get(host, 0)
+    if until > time.time():
+        raise GitHubError(f"rate limited by GitHub until {time.strftime('%H:%M', time.localtime(until))}")
+
+
+def error_text(status, url, raw):
+    """A failed request as gh worded it: HTTP 404: Not Found (https://api.github.com/...)."""
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        body = None
+    message = body.get("message") if isinstance(body, dict) else None
+    text = f"HTTP {status}: {message or http.client.responses.get(status, 'error')} ({url})"
+    details = [e.get("message") or e.get("code") for e in (body or {}).get("errors") or []
+               if isinstance(body, dict) and isinstance(e, dict)]
+    return "; ".join([text, *[d for d in details if d]])
+
+
+def call(host, method, url, body=None):
+    """One authenticated request to host's API, rate limits waited out: (parsed JSON or None, headers).
+    Raises Unauthorized without a working token, GitHubError for anything else that fails."""
+    data = None if body is None else json.dumps(body).encode()
+    for attempt in range(3):
+        held(host)
+        token = credentials(host)
+        if not token:  # nothing prherd does works signed out, and asking anyway spends the address's rate limit
+            raise Unauthorized(f"GitHub rejected the sign-in for {host}; sign in again" if host in REFUSED else
+                               f"not signed in to {host}")
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+                   "User-Agent": f"prherd/{__version__}", "Authorization": f"Bearer {token}"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        status, head, raw = send(method, url, data, headers)
+        if status == 401:
+            if refresh(host, token):
+                continue  # an expiring token, renewed
+            rejected(host, token)
+            raise Unauthorized(f"GitHub rejected the sign-in for {host}; sign in again")
+        wait = rate_limited(status, head, raw)
+        if wait is not None:
+            if wait > RATE_WAIT or attempt == 2:
+                HELD[host] = time.time() + max(wait, RATE_WAIT)
+                held(host)
+            time.sleep(wait)
+            continue
+        if status >= 400:
+            raise GitHubError(error_text(status, url, raw))
+        try:
+            return (json.loads(raw) if raw.strip() else None), head
+        except ValueError:
+            raise GitHubError(f"GitHub sent something that isn't JSON ({url})") from None
+    raise GitHubError(f"rate limited by GitHub ({url})")  # not reached: the last attempt raises above
+
+
+def rest(host, method, path, body=None):
+    """A REST call to a path under host's API, like repos/o/r/issues/7/labels. Returns the parsed body."""
+    return call(host, method, f"{endpoints(host)[0]}/{path}", body)[0]
+
+
+def pages(host, path):
+    """Each page of a REST listing, following its Link headers, as gh api --paginate --slurp did."""
+    url, out = f"{endpoints(host)[0]}/{path}", []
+    while url:
+        page, head = call(host, "GET", url)
+        out.append(page)
+        m = re.search(r'<([^>]+)>;\s*rel="next"', head.get("link", ""))
+        url = m[1] if m else None
+    return out
 
 
 def api(host, path):
-    pages = gh_json("api", "--hostname", host, "--paginate", "--slurp", path)
-    return [item for page in pages for item in page]
+    """Every item of a paged REST listing."""
+    return [item for page in pages(host, path) for item in page]
+
+
+def graphql(host, query, **variables):
+    """A GraphQL query or mutation. Errors read as gh worded them: GraphQL: <message> (<path>)."""
+    data = call(host, "POST", endpoints(host)[1], {"query": query, "variables": variables})[0] or {}
+    if errors := data.get("errors"):
+        messages = [str(e.get("message", "error")) for e in errors]
+        paths = [".".join(map(str, e.get("path") or [])) for e in errors]
+        raise GitHubError("GraphQL: " + "; ".join(f"{m} ({p})" if p else m for m, p in zip(messages, paths)),
+                          messages)
+    return data.get("data") or {}
+
+
+def split(repo):
+    """host/owner/name -> (host, owner/name, owner, name)."""
+    host, nwo = repo.split("/", 1)
+    owner, name = nwo.split("/", 1)
+    return host, nwo, owner, name
+
+
+# A remote or a typed repo: https://host/o/r(.git), ssh://git@host:22/o/r.git, git@host:o/r.git or host/o/r.
+REMOTE = re.compile(r"^(?:(?P<scheme>[a-z][\w+.-]*)://)?(?:[^@/]+@)?(?P<host>[^/:@]+)(?::\d+(?=/))?(?P<sep>[:/])/*"
+                    r"(?P<path>.+?)(?:\.git)?/*$", re.I)
+
+
+def parse_target(text):
+    """A repo as it's typed or as a git remote has it -> (host, owner/name, whether it's an SSH address), or None.
+    owner/repo is on github.com, or $GH_HOST as gh had it."""
+    text = text.strip()
+    if re.fullmatch(r"[\w.-]+/[\w.-]+", text):
+        return os.environ.get("GH_HOST") or "github.com", text.removesuffix(".git"), False
+    m = REMOTE.match(text)
+    if not m:
+        return None
+    parts = m["path"].split("/")
+    if len(parts) < 2 or not all(parts[-2:]):
+        return None
+    scheme = (m["scheme"] or "").lower()
+    ssh = scheme in ("ssh", "git+ssh") or not scheme and m["sep"] == ":"  # git@host:o/r is SSH; host/o/r is typed
+    return m["host"].lower(), "/".join(parts[-2:]), ssh
+
+
+def ssh_hostname(alias):
+    """The host an SSH alias from ~/.ssh/config stands for, as gh worked it out, or alias if ssh can't say."""
+    ssh = shutil.which("ssh")
+    if not ssh:
+        return alias
+    try:
+        r = subprocess.run([ssh, "-G", alias], capture_output=True, text=True, timeout=5, close_fds=False,
+                           creationflags=NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return alias
+    m = re.search(r"^hostname (\S+)$", r.stdout, re.M)
+    return m[1].lower() if m and not r.returncode else alias
+
+
+def checkout_remote(path):
+    """The GitHub repo a local checkout belongs to: the remote gh's `repo set-default` chose, else upstream,
+    github or origin, else the first. (host, owner/name)."""
+    try:
+        r = subprocess.run(["git", "-C", path, "config", "--get-regexp", r"^remote\..*\.(url|gh-resolved)$"],
+                           capture_output=True, text=True, timeout=10, close_fds=False, creationflags=NO_WINDOW)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise GitHubError(f"can't read {path}'s git remotes: {e}") from None
+    urls, chosen = {}, None
+    for line in r.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        name, field = key[len("remote."):].rsplit(".", 1)
+        if field == "url":
+            urls.setdefault(name, value)
+        elif value:
+            chosen = name
+    if not urls:
+        raise GitHubError(f"{path} has no git remote")
+    rank = lambda name: (name != chosen, {"upstream": 0, "github": 1, "origin": 2}.get(name, 3))
+    for name in sorted(urls, key=rank):
+        if parsed := parse_target(urls[name]):
+            host, nwo, ssh = parsed
+            return (ssh_hostname(host) if ssh else host), nwo
+    raise GitHubError(f"none of {path}'s git remotes is a GitHub repo")
 
 
 def resolve(target):
-    """owner/repo or a local checkout -> "host/owner/repo"."""
+    """owner/repo, host/owner/repo, a URL or a local checkout -> "host/owner/repo", as GitHub names it now
+    (a renamed or moved repo by its new name)."""
     path = os.path.expanduser(target)
-    local = os.path.isdir(path)
-    r = gh("repo", "view", *([] if local else [target]), "--json", "url", "--jq", ".url",
-           cwd=path if local else None)
-    if r.returncode:
-        raise RuntimeError(output(r) or f"can't resolve {target}")
-    return r.stdout.strip().split("://", 1)[1]
+    if os.path.isdir(path):
+        host, nwo = checkout_remote(path)
+    elif parsed := parse_target(target):
+        host, nwo, ssh = parsed
+        host = ssh_hostname(host) if ssh else host
+    else:
+        raise GitHubError(f"can't tell which repo {target} is: give owner/repo, a URL or a local checkout")
+    url = (rest(host, "GET", f"repos/{nwo}") or {}).get("html_url") or ""
+    if "://" not in url:
+        raise GitHubError(f"can't resolve {target}")
+    return url.split("://", 1)[1].rstrip("/")
+
+
+# Signing in. A host's token comes from the environment, as gh read it, or from the sign-in saved on this machine.
+SIGNINS = {}  # host -> its saved sign-in {"token", "refresh", "expires", "via"}, or None: read once a run
+REJECTED = set()  # tokens GitHub has answered 401 to: never sent again this run
+REFUSED = set()  # hosts whose last token GitHub refused, until they're signed in to again
+SIGNED_OUT = []  # called with a host once its token stops working, so the window can ask for a sign-in
+SIGNIN_LOCK = threading.RLock()
+KEYCHAIN = "prherd"  # the service the sign-ins are saved under in the keychain, each under its host
+WHERE = {"darwin": "the macOS Keychain", "win32": "Windows Credential Manager"}.get(sys.platform, "your keyring")
+
+
+def env_token(host):
+    """(variable, token) from the environment as gh reads it: GH_TOKEN or GITHUB_TOKEN for github.com and GHE.com,
+    GH_ENTERPRISE_TOKEN or GITHUB_ENTERPRISE_TOKEN for a GitHub Enterprise Server. (None, None) if unset."""
+    names = (("GH_TOKEN", "GITHUB_TOKEN") if host == "github.com" or host.endswith(".ghe.com")
+             else ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"))
+    return next(((name, os.environ[name]) for name in names if os.environ.get(name)), (None, None))
+
+
+def signin(host):
+    with SIGNIN_LOCK:
+        if host not in SIGNINS:
+            SIGNINS[host] = load_signin(host)
+        return SIGNINS[host]
+
+
+def credentials(host):
+    """The token to send to host, or None: the environment's wins, as it did with gh."""
+    token = env_token(host)[1]
+    if token:
+        return None if token in REJECTED else token
+    saved = signin(host)
+    if saved and saved.get("expires") and saved["expires"] - 60 < time.time():
+        refresh(host, saved["token"])  # an expiring token about to: renew it first
+        saved = signin(host)
+    return saved["token"] if saved and saved["token"] not in REJECTED else None
+
+
+def oauth(host, path, **fields):
+    """A form POST to GitHub's OAuth endpoints, answered in JSON. GitHub says what went wrong in "error"."""
+    status, _, raw = send("POST", f"{endpoints(host)[2]}/{path}", urllib.parse.urlencode(fields).encode(),
+                          {"Accept": "application/json", "User-Agent": f"prherd/{__version__}",
+                           "Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        answer = json.loads(raw)
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict):
+        raise GitHubError(f"GitHub's sign-in answered HTTP {status} with something that isn't JSON")
+    return answer
+
+
+def granted(answer, via):
+    """A token GitHub granted, as it's saved: an expiring one with its refresh token and when it expires."""
+    expires = answer.get("expires_in")
+    return {"token": answer["access_token"], "refresh": answer.get("refresh_token"),
+            "expires": time.time() + int(expires) if expires else None, "via": via}
+
+
+def refresh(host, token):
+    """Renew an expiring token. True if there's a new one to use (here, or from another thread), False if it
+    can't be renewed. A network failure raises, rather than sign out over a blip."""
+    with SIGNIN_LOCK:
+        saved = signin(host)
+        if not saved or not saved.get("refresh") or env_token(host)[1]:
+            return False
+        if saved["token"] != token:
+            return True
+        answer = oauth(host, "login/oauth/access_token", client_id=CLIENT_ID, grant_type="refresh_token",
+                       refresh_token=saved["refresh"])
+        if "access_token" not in answer:  # bad_refresh_token: spent, or six months unused
+            return False
+        save_signin(host, granted(answer, saved["via"]))
+        return True
+
+
+def rejected(host, token):
+    """GitHub answered 401 to token: stop sending it, forget it if it's the saved one, and say host is signed out.
+    Once per token, so a run of failing requests says so once."""
+    with SIGNIN_LOCK:
+        if not token or token in REJECTED:
+            return
+        REJECTED.add(token)
+        REFUSED.add(host)
+        saved = signin(host)
+        if saved and saved["token"] == token:
+            delete_signin(host)
+    for told in list(SIGNED_OUT):
+        told(host)
+
+
+class SignInFailed(Exception):
+    """Why a sign-in didn't work, as the window says it."""
+
+
+DEVICE_ERRORS = {
+    "expired_token": "The code expired before it was entered. Start again for a new one.",
+    "access_denied": "Sign-in was declined on GitHub.",
+    "device_flow_disabled": "prherd's GitHub app can't sign in this way right now. Paste a token instead.",
+}
+
+
+def sign_in(host, show, wait):
+    """Sign in to host with GitHub's device flow. show(user_code, url) is called once there's a code to enter;
+    wait(seconds) sleeps between checks and returns True to cancel. Returns account(host); raises SignInFailed
+    with what to tell the user."""
+    try:
+        start = oauth(host, "login/device/code", client_id=CLIENT_ID, scope=" ".join(SCOPES))
+    except GitHubError as e:
+        raise SignInFailed(f"Couldn't start signing in: {e}") from None
+    if "device_code" not in start:
+        raise SignInFailed(DEVICE_ERRORS.get(start.get("error"), "Couldn't start signing in: "
+                                             f"{start.get('error_description') or start.get('error') or start}"))
+    show(start["user_code"], start.get("verification_uri") or f"https://{host}/login/device")
+    interval = int(start.get("interval") or 5)
+    deadline = time.monotonic() + int(start.get("expires_in") or 900)
+    while True:
+        if wait(interval):
+            raise SignInFailed("Sign-in cancelled.")
+        if time.monotonic() > deadline:
+            raise SignInFailed(DEVICE_ERRORS["expired_token"])
+        try:
+            answer = oauth(host, "login/oauth/access_token", client_id=CLIENT_ID, device_code=start["device_code"],
+                           grant_type="urn:ietf:params:oauth:grant-type:device_code")
+        except GitHubError:
+            continue  # a blip: the code is still good until the deadline
+        error = answer.get("error")
+        if error == "authorization_pending":
+            continue
+        if error == "slow_down":  # GitHub adds 5 seconds, and says what the interval is now
+            interval = int(answer.get("interval") or interval + 5)
+            continue
+        if error or "access_token" not in answer:
+            raise SignInFailed(DEVICE_ERRORS.get(error, f"GitHub didn't sign you in: "
+                                                        f"{answer.get('error_description') or error or answer}"))
+        return use(host, granted(answer, "browser"))
+
+
+def use(host, saved):
+    """Save a sign-in and check it on GitHub: account(host), or SignInFailed (and nothing saved) if it's refused."""
+    save_signin(host, saved)
+    try:
+        who = account(host)
+    except GitHubError as e:
+        delete_signin(host)
+        raise SignInFailed(f"GitHub didn't accept that token ({e})." if isinstance(e, Unauthorized)
+                           else f"Couldn't check the sign-in: {e}") from None
+    return who
+
+
+def use_token(host, token):
+    """Sign in to host with a token pasted in Settings."""
+    token = token.strip()
+    if not token or any(c.isspace() for c in token):
+        raise SignInFailed("That doesn't look like a token.")
+    return use(host, {"token": token, "refresh": None, "expires": None, "via": "pasted"})
+
+
+def find_gh():
+    """gh's absolute path, if it's installed, for importing its sign-in."""
+    found = shutil.which("gh") or next((p for p in GH_FALLBACKS if os.access(p, os.X_OK)), None)
+    return os.path.abspath(found) if found else None
+
+
+def gh_token(host):
+    """The token gh is signed in to host with, or None: offered once, so people who used gh stay signed in."""
+    gh = find_gh()
+    if not gh:
+        return None
+    try:
+        r = subprocess.run([gh, "auth", "token", "--hostname", host], capture_output=True, text=True, timeout=30,
+                           close_fds=False, creationflags=NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    token = r.stdout.strip()
+    return token if not r.returncode and token and not any(c.isspace() for c in token) else None
+
+
+def use_gh(host):
+    token = gh_token(host)
+    if not token:
+        raise SignInFailed("gh isn't signed in to this host.")
+    return use(host, {"token": token, "refresh": None, "expires": None, "via": "gh"})
+
+
+def sign_out(host):
+    """Forget host's saved sign-in, here and in the keychain."""
+    delete_signin(host)
+
+
+def account(host):
+    """Who host's token signs in as, for the window: {"login", "scopes", "via", "where"}.
+    scopes is None for a token that has none to list (fine-grained, or GitHub Actions'). Raises Unauthorized if
+    there's no token or GitHub refuses it, GitHubError if it can't be asked."""
+    me, head = call(host, "GET", f"{endpoints(host)[0]}/user")
+    name = env_token(host)[0]
+    saved = None if name else signin(host)
+    scopes = head.get("x-oauth-scopes")
+    return {"login": (me or {}).get("login") or "", "via": name or (saved or {}).get("via") or "",
+            "scopes": [s.strip() for s in scopes.split(",") if s.strip()] if scopes is not None else None,
+            "where": "" if name else (saved or {}).get("where", "")}
+
+
+# Where sign-ins are kept: the system's keychain, or where there's none, a file only this user can read.
+TOKENS = os.path.join(os.path.dirname(CONFIG), "prherd-signin.json")
+
+
+def run_quiet(argv, stdin=None):
+    try:
+        return subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=15, close_fds=False,
+                              creationflags=NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def keychain(action, host, secret=None):
+    """Read, save or delete host's secret in the system's keychain. A read gives the secret, or "" if there's
+    none saved; a save or delete gives True. None if there's no keychain to use, or it failed."""
+    if sys.platform == "win32":
+        return wincred(action, host, secret)
+    if sys.platform == "darwin":
+        tool, find = "/usr/bin/security", ["find-generic-password", "-s", KEYCHAIN, "-a", host, "-w"]
+        if action == "read":
+            r = run_quiet([tool, *find])
+            return None if r is None else r.stdout.strip() if not r.returncode else "" if r.returncode == 44 else None
+        if action == "delete":
+            r = run_quiet([tool, "delete-generic-password", "-s", KEYCHAIN, "-a", host])
+            return True if r is not None and r.returncode in (0, 44) else None
+        # Through `security -i` on stdin, so the secret is never in an argument list, which ps can show.
+        r = run_quiet([tool, "-i"], f"add-generic-password -U -s {KEYCHAIN} -a {host} -w {secret}\n")
+        return True if r is not None and keychain("read", host) == secret else None
+    tool = shutil.which("secret-tool")
+    if not tool:
+        return None
+    where = ["service", KEYCHAIN, "host", host]
+    if action == "read":
+        r = run_quiet([tool, "lookup", *where])
+        return None if r is None else r.stdout.strip() if not r.returncode else "" if not r.stderr.strip() else None
+    if action == "delete":
+        r = run_quiet([tool, "clear", *where])
+        return True if r is not None and not r.returncode else None
+    r = run_quiet([tool, "store", f"--label=prherd: {host}", *where], secret)  # secret-tool reads it from stdin
+    return True if r is not None and not r.returncode and keychain("read", host) == secret else None
+
+
+def wincred(action, host, secret=None):
+    """keychain() on Windows: a generic credential in Credential Manager, through advapi32."""
+    import ctypes
+    from ctypes import wintypes
+
+    class CREDENTIAL(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD), ("TargetName", wintypes.LPWSTR),
+                    ("Comment", wintypes.LPWSTR), ("LastWritten", wintypes.FILETIME),
+                    ("CredentialBlobSize", wintypes.DWORD), ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                    ("Persist", wintypes.DWORD), ("AttributeCount", wintypes.DWORD),
+                    ("Attributes", ctypes.c_void_p), ("TargetAlias", wintypes.LPWSTR),
+                    ("UserName", wintypes.LPWSTR)]
+
+    try:
+        advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    except OSError:
+        return None
+    pointer = ctypes.POINTER(CREDENTIAL)
+    advapi.CredReadW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(pointer))
+    advapi.CredWriteW.argtypes = (pointer, wintypes.DWORD)
+    advapi.CredDeleteW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD)
+    advapi.CredFree.argtypes = (ctypes.c_void_p,)
+    generic, not_found, target = 1, 1168, f"{KEYCHAIN}:{host}"
+    if action == "read":
+        found = pointer()
+        if not advapi.CredReadW(target, generic, 0, ctypes.byref(found)):
+            return "" if ctypes.get_last_error() == not_found else None
+        try:
+            return ctypes.string_at(found.contents.CredentialBlob, found.contents.CredentialBlobSize).decode()
+        finally:
+            advapi.CredFree(found)
+    if action == "delete":
+        return True if advapi.CredDeleteW(target, generic, 0) or ctypes.get_last_error() == not_found else None
+    blob = ctypes.create_string_buffer(secret.encode(), len(secret.encode()))
+    cred = CREDENTIAL(Type=generic, TargetName=target, UserName=host, Persist=2,  # 2: this user, on this machine
+                      CredentialBlobSize=len(blob), CredentialBlob=ctypes.cast(blob, ctypes.POINTER(ctypes.c_ubyte)))
+    return True if advapi.CredWriteW(ctypes.byref(cred), 0) else None
+
+
+def token_file():
+    try:
+        with open(TOKENS, encoding="utf-8") as f:
+            saved = json.load(f)
+        return saved if isinstance(saved, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_token_file(saved):
+    """Write the file of sign-ins so only this user can read it, from the moment it exists."""
+    os.makedirs(os.path.dirname(TOKENS), exist_ok=True)
+    tmp = f"{TOKENS}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(saved, f)
+    os.replace(tmp, TOKENS)
+
+
+def load_signin(host):
+    """host's saved sign-in from the keychain, or the file where there isn't one. None if there's neither."""
+    secret = keychain("read", host)
+    where = WHERE
+    if not secret:
+        secret, where = token_file().get(host), TOKENS
+    try:
+        saved = json.loads(base64.b64decode(secret)) if isinstance(secret, str) and secret else None
+    except ValueError:
+        saved = None
+    if not isinstance(saved, dict) or not isinstance(saved.get("token"), str):
+        return None
+    return dict(saved, where=where)
+
+
+def save_signin(host, saved):
+    """Keep a sign-in, in the keychain if there is one, else in the file. Base64, so it's one word to `security`."""
+    saved = {key: saved.get(key) for key in ("token", "refresh", "expires", "via")}
+    secret = base64.b64encode(json.dumps(saved).encode()).decode()
+    with SIGNIN_LOCK:
+        if keychain("save", host, secret):
+            where, others = WHERE, {k: v for k, v in token_file().items() if k != host}
+            if others != token_file():
+                write_token_file(others)
+        else:
+            write_token_file(dict(token_file(), **{host: secret}))
+            where = TOKENS
+        SIGNINS[host] = dict(saved, where=where)
+        REJECTED.discard(saved["token"])
+        REFUSED.discard(host)
+
+
+def delete_signin(host):
+    with SIGNIN_LOCK:
+        keychain("delete", host)
+        saved = token_file()
+        if host in saved:
+            del saved[host]
+            write_token_file(saved)
+        SIGNINS[host] = None
 
 
 def is_bot(item):
@@ -108,9 +674,8 @@ def is_bot(item):
 def pushed_at(host, nwo, pr):
     """When the PR head last changed by GitHub's clock (git dates can be faked): the head
     commit's newest check suite or the PR's latest force-push. None if neither exists."""
-    pages = gh_json("api", "--hostname", host, "--paginate", "--slurp",
-                    f"repos/{nwo}/commits/{pr['headRefOid']}/check-suites?per_page=100")
-    times = [s["created_at"] for page in pages for s in page["check_suites"]]
+    times = [s["created_at"] for page in pages(host, f"repos/{nwo}/commits/{pr['headRefOid']}/check-suites?per_page=100")
+             for s in page["check_suites"]]
     times += [e["created_at"] for e in api(host, f"repos/{nwo}/issues/{pr['number']}/timeline?per_page=100")
               if e.get("event") == "head_ref_force_pushed"]
     return max(times, default=None)
@@ -151,74 +716,186 @@ def dont_merge(pr):
     return any(label["name"].lower() == DONT_MERGE for label in pr["labels"])
 
 
+# What a merge needs to know about a pull request, as gh pr merge asked. Older GitHub Enterprise Servers have no
+# merge queue fields, so the query is asked again without them there.
+MERGE_STATE = ("query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
+               "pullRequest(number:$number){id state mergeStateStatus baseRefName%s}}}")
+QUEUE_FIELDS = " isInMergeQueue isMergeQueueEnabled"
+
+
+def merge_state(repo, number):
+    host, _, owner, name = split(repo)
+    try:
+        data = graphql(host, MERGE_STATE % QUEUE_FIELDS, owner=owner, name=name, number=number)
+    except GitHubError as e:
+        if not any("MergeQueue" in m for m in e.messages):
+            raise
+        data = graphql(host, MERGE_STATE % "", owner=owner, name=name, number=number)
+    pr = ((data.get("repository") or {}).get("pullRequest"))
+    if not pr:
+        raise GitHubError(f"pull request #{number} not found")
+    return pr
+
+
+ENABLE_AUTO = ("mutation($id:ID!,$sha:GitObjectID){enablePullRequestAutoMerge(input:{pullRequestId:$id,"
+               "mergeMethod:SQUASH,expectedHeadOid:$sha}){clientMutationId}}")
+
+
+def blocked(status, admin):
+    """Why GitHub won't merge a pull request now, as gh pr merge said it, or "" if it will. --admin gets past
+    branch protection and an out-of-date branch, not a conflict."""
+    return {"BLOCKED": "" if admin else "the base branch policy prohibits the merge",
+            "BEHIND": "" if admin else "the head branch is not up to date with the base branch",
+            "DIRTY": "the merge commit cannot be cleanly created"}.get(status, "")
+
+
 def merge(repo, pr, mode, live=lambda: True):
-    """Squash merge pr at the head the poll saw. live() is asked before each merge command: False once the repo
-    is no longer watched as it was when the poll began."""
+    """Squash merge pr at the head the poll saw, as gh pr merge --squash --match-head-commit did. live() is asked
+    before each request that merges: False once the repo is no longer watched as it was when the poll began."""
+    host, nwo = repo.split("/", 1)
     # The poll's list can be a while old by now, and a merge can't be taken back.
     try:
-        if dont_merge(gh_json("pr", "view", str(pr["number"]), "-R", repo, "--json", "labels")):
+        if dont_merge({"labels": api(host, f"repos/{nwo}/issues/{pr['number']}/labels?per_page=100")}):
             return "marked don't merge; not merging"
     except (RuntimeError, ValueError) as e:
         return f"failed to re-check labels; not merging, retrying ({e})"
     stopped = "no longer watched; not merging"
     if not live():  # set inactive or removed while the labels were looked up
         return stopped
-    args = ["pr", "merge", str(pr["number"]), "-R", repo, "--squash",
-            "--match-head-commit", pr["headRefOid"]]
-    if not mode:
-        r = gh(*args, "--auto")
-        if not r.returncode:
-            return "merge queued behind required checks"
-        # Repos without auto-merge allowed reject --auto. Only that error falls back to
-        # merging now, so a conflict or a failing required check still stops us.
-        if not re.search(r"auto.?merge", output(r), re.I):
-            return f"MERGE FAILED: {output(r)}"
-        if not live():
-            return stopped
-    r = gh(*args, *(["--admin"] if mode == "admin" else []))
-    if r.returncode:
-        return f"MERGE FAILED: {output(r)}"
-    # Without --auto gh still enables auto-merge (or the merge queue) when required
-    # checks are pending, so success is not proof of a merge. Trust gh's wording.
-    if "merged pull request" in output(r).lower():
-        return f"merged now ({mode or 'auto-merge unavailable'})"
-    return f"not merged — {output(r)}"
+    try:
+        state = merge_state(repo, pr["number"])
+        if state.get("isInMergeQueue"):
+            return "merge queued behind required checks" if not mode else "not merged — already in the merge queue"
+        if state["state"] == "MERGED":
+            return "not merged — already merged"
+        if state.get("isMergeQueueEnabled") and mode != "admin":  # only an admin merge skips a required queue
+            graphql(host, ENABLE_AUTO, id=state["id"], sha=pr["headRefOid"])
+            return ("merge queued behind required checks" if not mode else
+                    f"not merged — will be added to the merge queue for {state['baseRefName']} when ready")
+        status = state.get("mergeStateStatus")
+        if not mode:
+            if status in ("CLEAN", "HAS_HOOKS", "UNSTABLE"):  # nothing to wait for: gh merged these at once
+                return merged(repo, pr, "checks already passed", live)
+            try:
+                graphql(host, ENABLE_AUTO, id=state["id"], sha=pr["headRefOid"])
+                return "merge queued behind required checks"
+            except GitHubError as e:
+                # Repos without auto-merge allowed refuse it. Only that falls back to merging now, so a conflict
+                # or a failing required check still stops us. GitHub's own words, not gh's, which named the
+                # mutation (enablePullRequestAutoMerge) and so matched any error at all.
+                if not any(re.search(r"auto.?merge", m, re.I) for m in e.messages):
+                    raise
+            if not live():
+                return stopped
+        if reason := blocked(status, mode == "admin"):
+            return f"MERGE FAILED: not mergeable: {reason}"
+    except (RuntimeError, ValueError) as e:
+        return f"MERGE FAILED: {e}"
+    return merged(repo, pr, mode or "auto-merge unavailable", live)
+
+
+def merged(repo, pr, why, live):
+    """The merge itself, only if pr's head is still the commit the poll saw."""
+    host, nwo = repo.split("/", 1)
+    if not live():
+        return "no longer watched; not merging"
+    try:
+        r = rest(host, "PUT", f"repos/{nwo}/pulls/{pr['number']}/merge",
+                 {"merge_method": "squash", "sha": pr["headRefOid"]}) or {}
+    except (RuntimeError, ValueError) as e:
+        return f"MERGE FAILED: {e}"
+    # GitHub says merged: true once it has; anything else is not proof of a merge.
+    return f"merged now ({why})" if r.get("merged") else f"not merged — {r.get('message') or r}"
+
+
+def comment(repo, number, body):
+    host, nwo = repo.split("/", 1)
+    rest(host, "POST", f"repos/{nwo}/issues/{number}/comments", {"body": body})
 
 
 def request_review(repo, number):
-    r = gh("pr", "comment", str(number), "-R", repo, "--body", "@codex review")
-    return "asked Codex for a review" if not r.returncode else f"review request FAILED: {output(r)}"
+    try:
+        comment(repo, number, "@codex review")
+    except (RuntimeError, ValueError) as e:
+        return f"review request FAILED: {e}"
+    return "asked Codex for a review"
 
 
 def mark(repo, number, dont):
     """Add or remove the don't-merge label. A poll then cancels any auto-merge already queued."""
     host, nwo = repo.split("/", 1)
     labels = f"repos/{nwo}/issues/{number}/labels"
-    if dont:
-        # Without --force this leaves a label the repo already has as it is, and fails; that's fine.
-        gh("label", "create", DONT_MERGE, "-R", repo, "--color", "B60205",
-           "--description", "prherd won't merge this pull request")
-        r = gh("api", "--hostname", host, "-X", "POST", labels, "-f", f"labels[]={DONT_MERGE}")
-    else:
-        r = gh("api", "--hostname", host, "-X", "DELETE", f"{labels}/{DONT_MERGE}")
     done = "marked don't merge" if dont else "cleared don't merge"
-    return done if not r.returncode else f"{done} FAILED: {output(r)}"
+    try:
+        if dont:
+            try:  # a label the repo already has is left as it is, and this fails; that's fine
+                rest(host, "POST", f"repos/{nwo}/labels", {"name": DONT_MERGE, "color": "B60205",
+                                                           "description": "prherd won't merge this pull request"})
+            except GitHubError:
+                pass
+            rest(host, "POST", labels, {"labels": [DONT_MERGE]})
+        else:
+            rest(host, "DELETE", f"{labels}/{DONT_MERGE}")
+    except (RuntimeError, ValueError) as e:
+        return f"{done} FAILED: {e}"
+    return done
 
 
 def browse(repo, number=None):
     """Open a PR, or the repo if number is None, in the browser."""
-    r = gh("browse", *([number] if number else []), "-R", repo)
-    return "opened in browser" if not r.returncode else f"open in browser FAILED: {output(r)}"
+    url = f"https://{repo}" + (f"/pull/{number}" if number else "")
+    try:
+        opened = webbrowser.open(url)
+    except webbrowser.Error as e:
+        return f"open in browser FAILED: {e}"
+    return "opened in browser" if opened else f"open in browser FAILED: no browser to open {url}"
+
+
+UPDATE_STATE = ("query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
+                "pullRequest(number:$number){id mergeable headRefOid headRefName baseRefName "
+                "headRepositoryOwner{login}}}}")
+UPDATE_BRANCH = ("mutation($id:ID!,$sha:GitObjectID){updatePullRequestBranch(input:{pullRequestId:$id,"
+                 "expectedHeadOid:$sha,updateMethod:MERGE}){clientMutationId}}")
 
 
 def update_branch(repo, number):
-    r = gh("pr", "update-branch", str(number), "-R", repo)
-    return "branch updated" if not r.returncode else f"update branch FAILED: {output(r)}"
+    """Merge the base branch into the PR's, as gh pr update-branch did."""
+    host, nwo, owner, name = split(repo)
+    conflicts = "update branch FAILED: Cannot update PR branch due to conflicts"
+    try:
+        pr = (graphql(host, UPDATE_STATE, owner=owner, name=name, number=int(number)).get("repository")
+              or {}).get("pullRequest")
+        if not pr:
+            raise GitHubError(f"pull request #{number} not found")
+        if pr["mergeable"] == "CONFLICTING":
+            return conflicts
+        head = pr["headRefName"]
+        head_owner = (pr.get("headRepositoryOwner") or {}).get("login")
+        if head_owner and head_owner != owner:  # a fork's branch
+            head = f"{head_owner}:{head}"
+        compare = rest(host, "GET", f"repos/{nwo}/compare/{urllib.parse.quote(pr['baseRefName'])}..."
+                                    f"{urllib.parse.quote(head)}") or {}
+        if compare.get("behind_by") == 0:  # already up to date
+            return "branch updated"
+        graphql(host, UPDATE_BRANCH, id=pr["id"], sha=pr["headRefOid"])
+    except GitHubError as e:
+        if "merge conflict between base and head" in e.messages:
+            return conflicts
+        return f"update branch FAILED: {e}"
+    except (RuntimeError, ValueError) as e:
+        return f"update branch FAILED: {e}"
+    return "branch updated"
+
+
+DISABLE_AUTO = "mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){clientMutationId}}"
 
 
 def cancel_auto_merge(repo, pr):
-    r = gh("pr", "merge", str(pr["number"]), "-R", repo, "--disable-auto")
-    return "cancelled queued auto-merge" if not r.returncode else f"cancelling auto-merge FAILED: {output(r)}"
+    try:
+        graphql(split(repo)[0], DISABLE_AUTO, id=pr["id"])
+    except (RuntimeError, ValueError) as e:
+        return f"cancelling auto-merge FAILED: {e}"
+    return "cancelled queued auto-merge"
 
 
 def flag_conflict(repo, pr, live=lambda: True):
@@ -227,9 +904,9 @@ def flag_conflict(repo, pr, live=lambda: True):
     host, nwo = repo.split("/", 1)
     marker = CONFLICT.format(pr["headRefOid"])
     try:
-        me = gh_json("api", "--hostname", host, "user")["id"]
+        me = (rest(host, "GET", "user") or {})["id"]
         comments = api(host, f"repos/{nwo}/issues/{pr['number']}/comments?per_page=100")
-    except (RuntimeError, ValueError) as e:
+    except (RuntimeError, ValueError, KeyError) as e:
         return f"merge conflict; failed to fetch comments, retrying ({e})"
     # Only our own comment counts: anyone else posting the marker would silence the notice.
     if any((c.get("user") or {}).get("id") == me and marker in (c.get("body") or "") for c in comments):
@@ -237,10 +914,40 @@ def flag_conflict(repo, pr, live=lambda: True):
     if not live():  # set inactive or removed while the comments were fetched
         return "merge conflict; no longer watched, not commenting"
     # No @codex here: that would ask Codex for a review.
-    r = gh("pr", "comment", str(pr["number"]), "-R", repo, "--body",
-           f"This pull request has merge conflicts with `{pr['baseRefName']}`. "
-           f"Resolve them so it can be merged.\n\n{marker}")
-    return "merge conflict; commented on the PR" if not r.returncode else f"merge conflict; comment FAILED: {output(r)}"
+    try:
+        comment(repo, pr["number"], f"This pull request has merge conflicts with `{pr['baseRefName']}`. "
+                                    f"Resolve them so it can be merged.\n\n{marker}")
+    except (RuntimeError, ValueError) as e:
+        return f"merge conflict; comment FAILED: {e}"
+    return "merge conflict; commented on the PR"
+
+
+# The open pull requests, newest first, with what gh pr list --json gave for each.
+LIST_PRS = ("query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){"
+            "pullRequests(states:OPEN,first:100,after:$after,orderBy:{field:CREATED_AT,direction:DESC}){"
+            "pageInfo{hasNextPage endCursor} nodes{id number title headRefOid mergeable baseRefName headRefName "
+            "isDraft updatedAt labels(first:100){nodes{name}} autoMergeRequest{enabledAt} author{login __typename}}}}}")
+
+
+def open_prs(repo):
+    """Every open pull request in repo, shaped as gh pr list --json had them."""
+    host, _, owner, name = split(repo)
+    prs, after = [], None
+    while True:
+        repository = graphql(host, LIST_PRS, owner=owner, name=name, after=after).get("repository")
+        if not repository:
+            raise GitHubError(f"can't find {repo}")
+        page = repository["pullRequests"]
+        for pr in page["nodes"]:
+            author = pr.get("author") or {}
+            pr["labels"] = (pr.get("labels") or {}).get("nodes") or []
+            # gh named a GitHub App's account app/<name>, as the window shows it.
+            pr["author"] = {"login": ("app/" if author.get("__typename") == "Bot" else "") + author.get("login", ""),
+                            "is_bot": author.get("__typename") == "Bot"}
+            prs.append(pr)
+        if not page["pageInfo"]["hasNextPage"]:
+            return prs
+        after = page["pageInfo"]["endCursor"]
 
 
 def poll(repo, log, merge_mode, details=None, live=lambda: True):
@@ -253,10 +960,7 @@ def poll(repo, log, merge_mode, details=None, live=lambda: True):
     False cuts the pass short, for a repo that was set inactive or removed while it ran.
     """
     try:
-        # shortcut: PRs past the 1000th open one are never seen; page through the API if a repo gets there.
-        prs = gh_json("pr", "list", "-R", repo, "--state", "open", "--limit", "1000",
-                      "--json", "number,title,headRefOid,mergeable,baseRefName,labels,autoMergeRequest,isDraft,author,"
-                                "headRefName,updatedAt")
+        prs = open_prs(repo)
     except (RuntimeError, ValueError) as e:
         log(f"{repo}: failed to list open PRs; retrying ({e})")
         return None
@@ -406,51 +1110,36 @@ def timeline(pr, v, detail):
     return sorted((e for e in events if e[0]), key=lambda e: e[0])
 
 
-# The first gh with `api --slurp`, which every Codex lookup pages with.
-GH_MIN = (2, 48)
+def default_host():
+    """The host an owner/repo is on, and the one the window signs in to first: github.com, or $GH_HOST as gh had it."""
+    return os.environ.get("GH_HOST") or "github.com"
 
 
-def gh_version(text):
-    """`gh --version` output -> (2, 63, 2), or None if it isn't that."""
-    m = re.search(r"gh version (\d+)\.(\d+)(?:\.(\d+))?", text or "")
-    return tuple(int(n) for n in m.groups() if n is not None) if m else None
+def setup_checks(host=None):
+    """The first-run screen's checks: [(ok, title, note)]. Just the one now: signed in to GitHub."""
+    title = "Signed in to GitHub"
+    host = host or default_host()
+    try:
+        who = account(host)
+    except Unauthorized:
+        return [(False, title, "sign in below" if not env_token(host)[0] else
+                 f"GitHub refused ${env_token(host)[0]}; set it to a working token")]
+    except GitHubError as e:
+        return [(False, title, f"couldn't check: {e}")]
+    return [(True, title, who["login"] + ("" if host == "github.com" else f" on {host}"))]
 
 
-def setup_checks():
-    """The first-run screen's checks: [(ok, title, note)], for gh installed and new enough, then signed in."""
-    def ask(*args):
-        try:
-            return gh(*args)
-        except OSError:  # no gh to run: that raises, where a gh that fails returns an exit code
-            return None
-
-    dotted = lambda version: ".".join(map(str, version))
-    title, r = "GitHub CLI installed", ask("--version")
-    version = gh_version(r.stdout) if r and not r.returncode else None
-    if r is None:
-        installed = (False, title, "gh not found; install it from cli.github.com")
-    elif not version:
-        installed = (False, title, "couldn't read gh's version")
-    elif version < GH_MIN:
-        installed = (False, title, f"gh {dotted(version)} is too old; prherd needs {dotted(GH_MIN)} or newer")
-    else:
-        installed = (True, title, f"gh {dotted(version)}")
-    title, r = "Signed in", ask("auth", "status")
-    if r is None:
-        signed = (False, title, "needs gh")
-    elif r.returncode:
-        signed = (False, title, "run `gh auth login` in a terminal")
-    else:  # "✓ Logged in to github.com account octocat (keyring)"; "as octocat" before gh 2.40
-        m = re.search(r"Logged in to \S+ (?:account|as) (\S+)", r.stdout + r.stderr)
-        signed = (True, title, m[1] if m else "")
-    return [installed, signed]
+PR_STATE = ("query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
+            "pullRequest(number:$number){state mergedAt title number}}}")
 
 
 def pr_state(repo, number):
-    """{"state": "MERGED" | "CLOSED" | "OPEN", "mergedAt", "title", "number"} for one PR, or None if gh can't say."""
+    """{"state": "MERGED" | "CLOSED" | "OPEN", "mergedAt", "title", "number"} for one PR, or None if GitHub can't say."""
+    host, _, owner, name = split(repo)
     try:
-        state = gh_json("pr", "view", str(number), "-R", repo, "--json", "state,mergedAt,title,number")
-    except (RuntimeError, ValueError, OSError):
+        state = (graphql(host, PR_STATE, owner=owner, name=name, number=int(number)).get("repository")
+                 or {}).get("pullRequest")
+    except (RuntimeError, ValueError):
         return None
     return state if isinstance(state, dict) else None
 
@@ -517,7 +1206,7 @@ def notify(title, body):
         argv = [tool, "--app-name=prherd", "--", str(title), str(body)]
     else:
         return False
-    try:  # spawned as gh() is: no cwd and close_fds=False, so no fork
+    try:  # no cwd and close_fds=False, so no fork
         r = subprocess.run(argv, capture_output=True, text=True, timeout=10, close_fds=False, creationflags=NO_WINDOW)
     except (OSError, ValueError, subprocess.SubprocessError):  # ValueError: a NUL in the text
         return False
@@ -714,13 +1403,12 @@ def split_log(msg):
     return (short(m[1]), m[2]) if m else ("", msg.strip())
 
 
-def whoami():
-    """The login gh is signed in as, or "" if it can't say."""
+def whoami(host=None):
+    """The login host's sign-in is for, or "" if there's none or GitHub can't say."""
     try:
-        me = gh_json("api", "user")
-    except (RuntimeError, ValueError, OSError):
+        return account(host or default_host())["login"]
+    except (RuntimeError, ValueError):
         return ""
-    return me.get("login") or "" if isinstance(me, dict) else ""
 
 
 def save_settings(settings):
@@ -3281,13 +3969,16 @@ class App:
 MERGERS = ("ADMIN", "MAINTAIN", "WRITE")  # the repo permissions GitHub lets merge a pull request
 
 
+CAN_MERGE = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){viewerPermission}}"
+
+
 def can_merge(repo):
-    """Whether the account gh is signed in as may merge in repo. None if gh can't say."""
+    """Whether the account signed in may merge in repo. None if GitHub can't say."""
+    host, _, owner, name = split(repo)
     try:
-        answer = gh_json("repo", "view", repo, "--json", "viewerPermission")
-    except (RuntimeError, ValueError, OSError):
+        permission = (graphql(host, CAN_MERGE, owner=owner, name=name).get("repository") or {}).get("viewerPermission")
+    except (RuntimeError, ValueError):
         return None
-    permission = answer.get("viewerPermission") if isinstance(answer, dict) else None
     return permission in MERGERS if permission and isinstance(permission, str) else None
 
 
@@ -3310,12 +4001,12 @@ def reveal(path):
         argv = ["explorer", f"/select,{os.path.normpath(path)}"]
     else:
         argv = ["xdg-open", os.path.dirname(path)]
-    try:  # spawned as gh() is
+    try:  # no cwd and close_fds=False, so no fork
         r = subprocess.run(argv, capture_output=True, text=True, timeout=30, close_fds=False, creationflags=NO_WINDOW)
     except (OSError, subprocess.SubprocessError) as e:
         return f"can't show {path}: {e}"
     # Explorer exits 1 even when it opened.
-    return f"can't show {path}: {output(r)}" if r.returncode and sys.platform != "win32" else ""
+    return f"can't show {path}: {' '.join((r.stdout + r.stderr).split())}" if r.returncode and sys.platform != "win32" else ""
 
 
 SQUARE = (6, 6, 18, 6, 18, 18, 6, 18, 6, 6)  # stroked 12 wide, a rounded square that fills draw()'s grid
@@ -3867,7 +4558,7 @@ class FirstRun:
     yet, so they're put away until the first repo is added.
     """
 
-    CHECKS = ("GitHub CLI installed", "Signed in")  # setup_checks()'s titles, to show while it's still asking
+    CHECKS = ("Signed in to GitHub",)  # setup_checks()'s titles, to show while it's still asking
     STEPS = (("A thumbs-up from Codex", "on the pull request, or its review receipt saying no major issues for the"
                                         " current head."),
              ("Newer than the latest commit.", "A push or re-run check after the go-ahead voids it, using GitHub's"

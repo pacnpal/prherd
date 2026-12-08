@@ -2,6 +2,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import time
@@ -10,111 +11,271 @@ from unittest import mock
 
 import prherd as ca
 
+SEND = ca.send  # the real one: setUp swaps in one that refuses to reach the network
+
 REPO = "github.com/octo/direct-repo"
-ROW = f"{REPO}#7"  # FakeGh's one PR, as a window row
+ROW = f"{REPO}#7"  # FakeGitHub's one PR, as a window row
 HEAD = "bfd4fae453adcbc45e6cc0a4034898a3002d97ea"
 BOT = {"login": "chatgpt-codex-connector[bot]", "id": 199175422}
-ME = {"login": "watcher", "id": 42}  # the account gh is logged in as
+ME = {"login": "watcher", "id": 42}  # the account signed in
 CLEAN = "<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues. Keep them coming!\n\n**Reviewed commit:** `{}`"
 PUSHED, AFTER, BEFORE = "2026-10-26T11:17:58Z", "2026-10-26T11:27:33Z", "2026-10-26T11:00:00Z"
 THUMBS = [{"user": BOT, "content": "+1", "created_at": AFTER}]
+MERGED = (200, {"sha": "abc", "merged": True, "message": "Pull Request successfully merged"})
 
 
 def receipt(sha=HEAD[:10], at=AFTER, body=CLEAN):
     return {"user": BOT, "body": body.format(sha), "created_at": at}
 
 
-class FakeGh:
-    """Stands in for `gh`; records every call."""
+def graphql_names():
+    """prherd's GraphQL documents, by the name FakeGitHub records each under."""
+    return {ca.LIST_PRS: "list", ca.MERGE_STATE % ca.QUEUE_FIELDS: "merge state", ca.MERGE_STATE % "": "merge state",
+            ca.ENABLE_AUTO: "enable auto", ca.DISABLE_AUTO: "disable auto", ca.UPDATE_STATE: "update state",
+            ca.UPDATE_BRANCH: "update branch", ca.PR_STATE: "pr state", ca.CAN_MERGE: "can merge"}
 
-    def __init__(self, reactions=(), comments=(), fail=(), merge=(0, "✓ Squashed and merged pull request"),
-                 suites=(PUSHED,), timeline=(), mergeable="MERGEABLE", labels=(), late_labels=None, auto=None,
-                 more=()):
+
+def response(status, body, headers=None):
+    return status, dict(headers or {}), json.dumps(body).encode() if not isinstance(body, bytes) else body
+
+
+class FakeGitHub:
+    """Stands in for GitHub at send(), the one place prherd's requests leave; records every request as
+    (what, payload): "GET repos/o/r/issues/7/labels" and the JSON sent, or "graphql <name>" and its variables.
+    A request matching one of fail (a regex searched in what) fails: GitHub's error for it says boom."""
+
+    def __init__(self, reactions=(), comments=(), fail=(), merge=MERGED, suites=(PUSHED,), timeline=(),
+                 mergeable="MERGEABLE", labels=(), late_labels=None, auto=None, more=(), status="UNKNOWN",
+                 auto_error=None, queue=False, behind=1, permission="ADMIN", states=None):
         self.calls = []
         self.reactions, self.comments, self.fail, self.merge = reactions, comments, fail, merge
         self.suites, self.timeline, self.mergeable = suites, timeline, mergeable
         self.labels, self.auto = labels, auto
         self.more = more  # further PRs after #7, each as {"number": n, ...fields that differ from #7}
         self.late_labels = labels if late_labels is None else late_labels  # as seen right before a merge
+        # The merge: GitHub's mergeStateStatus (UNKNOWN: still working it out, so Queue waits and Force tries),
+        # what it says to enabling auto-merge, and whether a merge queue is required.
+        self.status, self.auto_error, self.queue = status, auto_error, queue
+        self.behind, self.permission, self.states = behind, permission, states or {}
+        self.names = graphql_names()
 
-    def __call__(self, *args, cwd=None):
-        self.calls.append((args, cwd))
-        done = lambda code, out: subprocess.CompletedProcess(args, code, out, "")
-        if any(f in " ".join(args) for f in self.fail):
-            return subprocess.CompletedProcess(args, 1, "", "boom")
-        if args[:2] == ("repo", "view"):
-            return done(0, "https://github.example/acme/local-repo\n" if cwd else f"https://github.com/{args[2]}\n")
-        if args[:2] == ("pr", "list"):
-            pr = {"number": 7, "title": "t", "headRefOid": HEAD, "mergeable": self.mergeable,
-                  "baseRefName": "main", "labels": [{"name": n} for n in self.labels],
-                  "autoMergeRequest": self.auto, "isDraft": False, "author": {"login": "octocat"}}
-            return done(0, json.dumps([pr, *(dict(pr, **more) for more in self.more)]))
-        if args[:2] == ("pr", "view"):
-            return done(0, json.dumps({"labels": [{"name": n} for n in self.late_labels]}))
-        if args[:2] == ("api", "--hostname") and args[-1] == "user":
-            return done(0, json.dumps(ME))
-        if args[0] == "api" and "check-suites" in args[-1]:
-            return done(0, json.dumps([{"check_suites": [{"created_at": t} for t in self.suites]}]))
-        if args[0] == "api" and "timeline" in args[-1]:
-            return done(0, json.dumps([list(self.timeline)]))
-        if args[0] == "api":
-            return done(0, json.dumps([list(self.reactions if "reactions" in args[-1] else self.comments)]))
-        if args[:2] == ("pr", "merge"):
-            return done(*self.merge)
-        return done(0, "")
+    def __call__(self, method, url, body=None, headers=None):
+        m = re.match(r"https?://([^/]+)/(?:api/v3/)?(.*)", url)
+        host, path = m[1].removeprefix("api."), m[2].split("?")[0]
+        payload = json.loads(body) if body else None
+        if path in ("graphql", "api/graphql"):
+            what, payload = f"graphql {self.names[payload['query']]}", payload["variables"]
+        else:
+            what = f"{method} {path}"
+        self.calls.append((what, payload))
+        if any(re.search(f, what) for f in self.fail):
+            return response(200, {"errors": [{"message": "boom"}]}) if what.startswith("graphql") else \
+                response(422, {"message": "boom"})
+        return self.answer(host, what, payload or {})
+
+    def pr(self, number):
+        pr = {"id": "PR_7", "number": 7, "title": "t", "headRefOid": HEAD, "mergeable": self.mergeable,
+              "baseRefName": "main", "headRefName": "feature", "labels": {"nodes": [{"name": n} for n in self.labels]},
+              "autoMergeRequest": self.auto, "isDraft": False, "updatedAt": AFTER,
+              "author": {"login": "octocat", "__typename": "User"}}
+        for more in self.more:
+            if more["number"] == number:
+                more = dict(more, id=f"PR_{number}")
+                if "labels" in more:
+                    more["labels"] = {"nodes": more["labels"]}
+                return dict(pr, **more)
+        return pr
+
+    def open_prs(self):
+        return [self.pr(7), *(self.pr(more["number"]) for more in self.more)]
+
+    def answer(self, host, what, payload):
+        ok = lambda body: response(200, body)
+        if what == "graphql list":
+            return ok({"data": {"repository": {"pullRequests": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": self.open_prs()}}}})
+        if what == "graphql merge state":
+            return ok({"data": {"repository": {"pullRequest": {
+                "id": f"PR_{payload['number']}", "state": "OPEN", "mergeStateStatus": self.status,
+                "baseRefName": "main", "isInMergeQueue": False, "isMergeQueueEnabled": self.queue}}}})
+        if what == "graphql enable auto" and self.auto_error:
+            return ok({"errors": [{"message": self.auto_error, "path": ["enablePullRequestAutoMerge"]}]})
+        if what in ("graphql enable auto", "graphql disable auto", "graphql update branch"):
+            return ok({"data": {}})
+        if what == "graphql update state":
+            pr = self.pr(payload["number"])
+            return ok({"data": {"repository": {"pullRequest": dict(
+                {k: pr[k] for k in ("id", "mergeable", "headRefOid", "headRefName", "baseRefName")},
+                headRepositoryOwner={"login": "octo"})}}})
+        if what == "graphql pr state":
+            state = self.states.get(payload["number"], {"state": "OPEN", "mergedAt": None, "title": "t",
+                                                        "number": payload["number"]})
+            return ok({"data": {"repository": {"pullRequest": state}}})
+        if what == "graphql can merge":
+            return ok({"data": {"repository": {"viewerPermission": self.permission}}})
+        if what == "GET user":
+            return response(200, ME, {"x-oauth-scopes": "repo, workflow"})
+        method, path = what.split(" ", 1)
+        if m := re.fullmatch(r"repos/([^/]+/[^/]+)", path):
+            return ok({"html_url": f"https://{host}/{m[1]}"})
+        if path.endswith("/check-suites"):
+            return ok({"check_suites": [{"created_at": t} for t in self.suites]})
+        if path.endswith("/timeline"):
+            return ok(list(self.timeline))
+        if path.endswith("/reactions"):
+            return ok(list(self.reactions))
+        if method == "GET" and path.endswith("/comments"):
+            return ok(list(self.comments))
+        if method == "GET" and path.endswith("/labels"):
+            return ok([{"name": n} for n in self.late_labels])
+        if method == "PUT" and path.endswith("/merge"):
+            return response(*self.merge)
+        if "/compare/" in path:
+            return ok({"behind_by": self.behind})
+        if method in ("POST", "DELETE"):
+            return response(201 if method == "POST" else 200, {})
+        return response(404, {"message": "Not Found"})
 
     def merges(self):
-        return [args for args, _ in self.calls if args[:2] == ("pr", "merge")]
+        """Every request that merges or queues one, or takes it out of the queue: (what, payload)."""
+        return [(what, payload) for what, payload in self.calls
+                if what in ("graphql enable auto", "graphql disable auto") or what.endswith("/merge")]
 
     def comments_posted(self):
-        return [args[-1] for args, _ in self.calls if args[:2] == ("pr", "comment")]
+        return [payload["body"] for what, payload in self.calls
+                if what.startswith("POST") and what.endswith("/comments")]
 
 
-class StatefulGh(FakeGh):
-    """A FakeGh whose label and auto-merge change as they're acted on, as GitHub's would."""
+def queued(number=7, head=HEAD):
+    return ("graphql enable auto", {"id": f"PR_{number}", "sha": head})
 
-    def __call__(self, *args, cwd=None):
-        if "POST" in args:
+
+def merged(number=7, head=HEAD, repo="octo/direct-repo"):
+    return (f"PUT repos/{repo}/pulls/{number}/merge", {"merge_method": "squash", "sha": head})
+
+
+def cancelled(number=7):
+    return ("graphql disable auto", {"id": f"PR_{number}"})
+
+
+class StatefulGitHub(FakeGitHub):
+    """A FakeGitHub whose label and auto-merge change as they're acted on, as GitHub's would."""
+
+    def answer(self, host, what, payload):
+        if what.endswith("/issues/7/labels") and what.startswith("POST"):
             self.labels = self.late_labels = ["do-not-merge"]
-        elif "DELETE" in args:
+        elif what.startswith("DELETE") and "/labels/" in what:
             self.labels = self.late_labels = []
-        elif "--disable-auto" in args:
+        elif what == "graphql disable auto":
             self.auto = None
-        return super().__call__(*args, cwd=cwd)
+        return super().answer(host, what, payload)
 
 
 def run(fake, mode=""):
     logs = []
-    with mock.patch.object(ca, "gh", fake):
+    with mock.patch.object(ca, "send", fake):
         rows = ca.poll(REPO, logs.append, lambda: mode)
     return rows, "\n".join(logs)
 
 
+def offline(method, url, body=None, headers=None):
+    raise AssertionError(f"a test reached for the network: {method} {url}")
+
+
 class Test(unittest.TestCase):
+    def setUp(self):
+        # Signed in with $GH_TOKEN, nothing saved or held from another test, nothing kept in a real keychain or
+        # file, and no request leaving unless a test hands send() a fake.
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        self.keychain = {}
+        for patch in (mock.patch.dict(os.environ, {"GH_TOKEN": "test-token"}),
+                      mock.patch.object(ca, "SIGNINS", {}), mock.patch.object(ca, "REJECTED", set()),
+                      mock.patch.object(ca, "REFUSED", set()), mock.patch.object(ca, "HELD", {}), mock.patch.object(ca, "SIGNED_OUT", []),
+                      mock.patch.object(ca, "TOKENS", f"{self.home.name}/signin.json"),
+                      mock.patch.object(ca, "keychain", self.fake_keychain), mock.patch.object(ca, "send", offline)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        for name in ("GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST", "PRHERD_API_URL"):
+            os.environ.pop(name, None)
+
+    def fake_keychain(self, action, host, secret=None):
+        if action == "read":
+            return self.keychain.get(host, "")
+        if action == "delete":
+            self.keychain.pop(host, None)
+        else:
+            self.keychain[host] = secret
+        return True
+
+
     def test_resolve(self):
-        fake = FakeGh()
-        with mock.patch.object(ca, "gh", fake):
-            self.assertEqual(ca.resolve("."), "github.example/acme/local-repo")
+        fake = FakeGitHub()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ca, "send", fake):
+            git = lambda *args: subprocess.run(["git", "-C", d, *args], check=True, capture_output=True)
+            git("init", "-q")
+            git("remote", "add", "origin", "git@github.example:acme/local-repo.git")
+            with mock.patch.dict(os.environ, {"GH_ENTERPRISE_TOKEN": "t"}), \
+                    mock.patch.object(ca, "ssh_hostname", lambda alias: alias):
+                self.assertEqual(ca.resolve(d), "github.example/acme/local-repo")
+            git("remote", "add", "upstream", "https://github.com/acme/upstream.git")  # upstream wins over origin
+            self.assertEqual(ca.resolve(d), "github.com/acme/upstream")
+            git("config", "remote.origin.gh-resolved", "base")  # as gh repo set-default leaves it: that wins
+            with mock.patch.dict(os.environ, {"GH_ENTERPRISE_TOKEN": "t"}), \
+                    mock.patch.object(ca, "ssh_hostname", lambda alias: alias):
+                self.assertEqual(ca.resolve(d), "github.example/acme/local-repo")
             self.assertEqual(ca.resolve("octo/direct-repo"), REPO)
+            self.assertEqual(ca.resolve("https://github.com/octo/direct-repo.git"), REPO)
+        self.assertEqual(fake.calls[-1], ("GET repos/octo/direct-repo", None))
+        with mock.patch.object(ca, "send", FakeGitHub(fail=["octo/missing"])), self.assertRaises(ca.GitHubError) as e:
+            ca.resolve("octo/missing")
+        self.assertEqual(str(e.exception), "HTTP 422: boom (https://api.github.com/repos/octo/missing)")
+        with self.assertRaises(ca.GitHubError):
+            ca.resolve("not a repo")
+
+    def test_parse_target(self):
+        for text, parsed in (("octo/repo", ("github.com", "octo/repo", False)),
+                             ("https://github.com/o/r.git", ("github.com", "o/r", False)),
+                             ("https://GHE.example/o/r/", ("ghe.example", "o/r", False)),
+                             ("git@github.com:o/r.git", ("github.com", "o/r", True)),
+                             ("ssh://git@ghe.example:22/o/r.git", ("ghe.example", "o/r", True)),
+                             ("ghe.example/o/r", ("ghe.example", "o/r", False)),
+                             ("git@work-alias:o/r", ("work-alias", "o/r", True)),
+                             ("https://x/", None), ("junk", None)):
+            self.assertEqual(ca.parse_target(text), parsed, text)
+        with mock.patch.dict(os.environ, {"GH_HOST": "ghe.example"}):
+            self.assertEqual(ca.parse_target("o/r"), ("ghe.example", "o/r", False))
+
+    def test_endpoints_by_host(self):
+        self.assertEqual(ca.endpoints("github.com"), ("https://api.github.com", "https://api.github.com/graphql",
+                                                      "https://github.com"))
+        self.assertEqual(ca.endpoints("acme.ghe.com"), ("https://api.acme.ghe.com", "https://api.acme.ghe.com/graphql",
+                                                        "https://acme.ghe.com"))
+        self.assertEqual(ca.endpoints("ghe.example"), ("https://ghe.example/api/v3", "https://ghe.example/api/graphql",
+                                                       "https://ghe.example"))
+        with mock.patch.dict(os.environ, {"PRHERD_API_URL": "http://127.0.0.1:8080/"}):
+            self.assertEqual(ca.endpoints("github.com")[0], "http://127.0.0.1:8080")
+        with mock.patch.dict(os.environ, {"PRHERD_API_URL": "https://evil.example"}):  # only a stand-in on this machine
+            self.assertEqual(ca.endpoints("github.com")[0], "https://api.github.com")
 
     def test_thumbs_up_merges_queued_on_head(self):
-        fake = FakeGh(reactions=THUMBS)
+        fake = FakeGitHub(reactions=THUMBS)
         rows, log = run(fake)
         self.assertEqual(rows[0][1], "👍")
-        merge = fake.merges()[0]
-        self.assertIn("--auto", merge)
-        self.assertEqual(merge[merge.index("--match-head-commit") + 1], HEAD)
+        self.assertEqual(fake.merges(), [queued()])  # auto-merge, pinned to the head the poll saw
+        self.assertIn("#7: merge queued behind required checks", log)
+        self.assertEqual(fake.calls[-2], ("graphql merge state", {"owner": "octo", "name": "direct-repo", "number": 7}))
 
     def test_eyes_shows_reviewing_without_merging(self):
-        fake = FakeGh(reactions=[dict(THUMBS[0], content="eyes")])
+        fake = FakeGitHub(reactions=[dict(THUMBS[0], content="eyes")])
         rows, log = run(fake)
         self.assertEqual(rows[0][1], "👀")
         self.assertIn("#7: Codex is reviewing (👀)", log)
         self.assertEqual(fake.merges(), [])
         # A clean verdict wins over a leftover 👀; a 👀 from before this head doesn't count.
-        rows, _ = run(FakeGh(reactions=[dict(THUMBS[0], content="eyes")], comments=[receipt()]))
+        rows, _ = run(FakeGitHub(reactions=[dict(THUMBS[0], content="eyes")], comments=[receipt()]))
         self.assertEqual(rows[0][1], "no major issues")
-        fake = FakeGh(reactions=[dict(THUMBS[0], content="eyes", created_at=BEFORE)])
+        fake = FakeGitHub(reactions=[dict(THUMBS[0], content="eyes", created_at=BEFORE)])
         rows, _ = run(fake)
         self.assertIsNone(rows[0][1])
         self.assertEqual(fake.merges(), [])
@@ -122,87 +283,113 @@ class Test(unittest.TestCase):
     def test_marked_pr_is_not_merged_in_any_mode(self):
         for mode in ("", "force", "admin"):
             for label in ("do-not-merge", "Do-Not-Merge"):  # GitHub labels ignore case
-                fake = FakeGh(reactions=THUMBS, labels=[label, "bug"])
+                fake = FakeGitHub(reactions=THUMBS, labels=[label, "bug"])
                 rows, log = run(fake, mode)
                 self.assertEqual(rows[0][1], "don't merge")
                 self.assertIn("#7: marked don't merge; skipping", log)
                 self.assertEqual(fake.merges(), [])
 
     def test_other_labels_do_not_block(self):
-        fake = FakeGh(reactions=THUMBS, labels=["do-not-merge-yet", "bug"])
+        fake = FakeGitHub(reactions=THUMBS, labels=["do-not-merge-yet", "bug"])
         rows, _ = run(fake)
         self.assertEqual((rows[0][1], len(fake.merges())), ("👍", 1))
 
     def test_marked_while_polling_is_not_merged(self):
-        fake = FakeGh(reactions=THUMBS, late_labels=["do-not-merge"])
+        fake = FakeGitHub(reactions=THUMBS, late_labels=["do-not-merge"])
         _, log = run(fake)
         self.assertEqual(fake.merges(), [])
         self.assertIn("marked don't merge; not merging", log)
 
     def test_labels_unreadable_before_merging_does_not_merge(self):
-        fake = FakeGh(reactions=THUMBS, fail=["pr view"])
+        fake = FakeGitHub(reactions=THUMBS, fail=["GET .*/labels"])
         _, log = run(fake)
         self.assertEqual(fake.merges(), [])
         self.assertIn("failed to re-check labels; not merging", log)
 
     def test_marking_cancels_queued_auto_merge(self):
         # Even with Auto-merge unticked: GitHub merges a queued PR by itself.
-        fake = FakeGh(labels=["do-not-merge"], auto={"enabledAt": AFTER}, reactions=THUMBS)
-        with mock.patch.object(ca, "gh", fake):
+        fake = FakeGitHub(labels=["do-not-merge"], auto={"enabledAt": AFTER}, reactions=THUMBS)
+        with mock.patch.object(ca, "send", fake):
             logs = []
             ca.poll(REPO, logs.append, lambda: None)
-        self.assertEqual(fake.merges(), [("pr", "merge", "7", "-R", REPO, "--disable-auto")])
+        self.assertEqual(fake.merges(), [cancelled()])
         self.assertIn(f"  {REPO}#7: cancelled queued auto-merge", logs)
-        fake = FakeGh(labels=["do-not-merge"], auto={"enabledAt": AFTER}, fail=["--disable-auto"])
+        fake = FakeGitHub(labels=["do-not-merge"], auto={"enabledAt": AFTER}, fail=["disable auto"])
         _, log = run(fake)
-        self.assertIn("cancelling auto-merge FAILED: boom", log)
+        self.assertIn("cancelling auto-merge FAILED: GraphQL: boom", log)
 
     def test_marked_conflict_is_not_commented_but_still_cancels_auto_merge(self):
         # Queued and conflicting: GitHub would merge it the moment the conflict is resolved.
-        fake = FakeGh(labels=["do-not-merge"], mergeable="CONFLICTING", auto={"enabledAt": AFTER})
+        fake = FakeGitHub(labels=["do-not-merge"], mergeable="CONFLICTING", auto={"enabledAt": AFTER})
         rows, _ = run(fake)
         self.assertEqual(rows[0][1], "don't merge")
         self.assertEqual(fake.comments_posted(), [])
-        self.assertEqual(len(fake.merges()), 1)
-        self.assertIn("--disable-auto", fake.merges()[0])
+        self.assertEqual(fake.merges(), [cancelled()])
 
     def test_mark_adds_and_removes_the_label(self):
-        fake = FakeGh()
-        with mock.patch.object(ca, "gh", fake):
+        fake = FakeGitHub()
+        with mock.patch.object(ca, "send", fake):
             self.assertEqual(ca.mark(REPO, "7", True), "marked don't merge")
             self.assertEqual(ca.mark(REPO, "7", False), "cleared don't merge")
         path = "repos/octo/direct-repo/issues/7/labels"
-        create, add, remove = [args for args, _ in fake.calls]
-        self.assertEqual(create[:3], ("label", "create", "do-not-merge"))
-        self.assertNotIn("--force", create)  # a repo's own label keeps its color and description
-        self.assertEqual(add, ("api", "--hostname", "github.com", "-X", "POST", path, "-f", "labels[]=do-not-merge"))
-        self.assertEqual(remove, ("api", "--hostname", "github.com", "-X", "DELETE", f"{path}/do-not-merge"))
+        # Created with POST, which leaves a repo's own label as it is (its color and description); never PATCHed.
+        self.assertEqual(fake.calls, [
+            ("POST repos/octo/direct-repo/labels",
+             {"name": "do-not-merge", "color": "B60205", "description": "prherd won't merge this pull request"}),
+            (f"POST {path}", {"labels": ["do-not-merge"]}), (f"DELETE {path}/do-not-merge", None)])
 
     def test_mark_failure_is_reported(self):
-        # "label create" also fails when the label already exists, so only the labeling call decides.
-        with mock.patch.object(ca, "gh", FakeGh(fail=["label create"])):
+        # Creating the label also fails when it already exists, so only the labeling call decides.
+        with mock.patch.object(ca, "send", FakeGitHub(fail=["POST repos/[^/]+/[^/]+/labels$"])):
             self.assertEqual(ca.mark(REPO, "7", True), "marked don't merge")
-        with mock.patch.object(ca, "gh", FakeGh(fail=["POST"])):
-            self.assertEqual(ca.mark(REPO, "7", True), "marked don't merge FAILED: boom")
-        with mock.patch.object(ca, "gh", FakeGh(fail=["DELETE"])):
-            self.assertEqual(ca.mark(REPO, "7", False), "cleared don't merge FAILED: boom")
+        issue = "https://api.github.com/repos/octo/direct-repo/issues/7/labels"
+        with mock.patch.object(ca, "send", FakeGitHub(fail=["POST"])):
+            self.assertEqual(ca.mark(REPO, "7", True), f"marked don't merge FAILED: HTTP 422: boom ({issue})")
+        with mock.patch.object(ca, "send", FakeGitHub(fail=["DELETE"])):
+            self.assertEqual(ca.mark(REPO, "7", False),
+                             f"cleared don't merge FAILED: HTTP 422: boom ({issue}/do-not-merge)")
 
     def test_browse_opens_a_pr_or_the_repo(self):
-        fake = FakeGh()
-        with mock.patch.object(ca, "gh", fake):
+        with mock.patch.object(ca.webbrowser, "open", return_value=True) as opened:
             self.assertEqual(ca.browse(REPO, "7"), "opened in browser")
-            self.assertEqual(ca.browse(REPO), "opened in browser")
-        self.assertEqual([args for args, _ in fake.calls], [("browse", "7", "-R", REPO), ("browse", "-R", REPO)])
-        with mock.patch.object(ca, "gh", FakeGh(fail=["browse"])):
+            self.assertEqual(ca.browse("ghe.example/o/r"), "opened in browser")
+        self.assertEqual(opened.call_args_list, [mock.call(f"https://{REPO}/pull/7"), mock.call("https://ghe.example/o/r")])
+        with mock.patch.object(ca.webbrowser, "open", return_value=False):
+            self.assertEqual(ca.browse(REPO, "7"), f"open in browser FAILED: no browser to open https://{REPO}/pull/7")
+        with mock.patch.object(ca.webbrowser, "open", side_effect=ca.webbrowser.Error("boom")):
             self.assertEqual(ca.browse(REPO, "7"), "open in browser FAILED: boom")
 
     def test_update_branch(self):
-        fake = FakeGh()
-        with mock.patch.object(ca, "gh", fake):
+        fake = FakeGitHub()
+        with mock.patch.object(ca, "send", fake):
             self.assertEqual(ca.update_branch(REPO, "7"), "branch updated")
-        self.assertEqual(fake.calls[0][0], ("pr", "update-branch", "7", "-R", REPO))
-        with mock.patch.object(ca, "gh", FakeGh(fail=["update-branch"])):
-            self.assertEqual(ca.update_branch(REPO, "7"), "update branch FAILED: boom")
+        self.assertEqual([what for what, _ in fake.calls],
+                         ["graphql update state", "GET repos/octo/direct-repo/compare/main...feature",
+                          "graphql update branch"])
+        self.assertEqual(fake.calls[-1][1], {"id": "PR_7", "sha": HEAD})  # only if no one has pushed since
+        fake = FakeGitHub(behind=0)  # already up to date: nothing to do, as gh had it
+        with mock.patch.object(ca, "send", fake):
+            self.assertEqual(ca.update_branch(REPO, "7"), "branch updated")
+        self.assertNotIn("graphql update branch", [what for what, _ in fake.calls])
+        conflicts = "update branch FAILED: Cannot update PR branch due to conflicts"
+        with mock.patch.object(ca, "send", FakeGitHub(mergeable="CONFLICTING")):
+            self.assertEqual(ca.update_branch(REPO, "7"), conflicts)
+        fake = FakeGitHub()
+        fake.answer = lambda host, what, payload: response(200, {"errors": [
+            {"message": "merge conflict between base and head", "path": ["updatePullRequestBranch"]}]}) \
+            if what == "graphql update branch" else FakeGitHub.answer(fake, host, what, payload)
+        with mock.patch.object(ca, "send", fake):
+            self.assertEqual(ca.update_branch(REPO, "7"), conflicts)
+        with mock.patch.object(ca, "send", FakeGitHub(fail=["update branch"])):
+            self.assertEqual(ca.update_branch(REPO, "7"), "update branch FAILED: GraphQL: boom")
+        fork = FakeGitHub()  # a fork's branch is compared as owner:branch
+        fork.answer = lambda host, what, payload: response(200, {"data": {"repository": {"pullRequest": {
+            "id": "PR_7", "mergeable": "MERGEABLE", "headRefOid": HEAD, "headRefName": "feature", "baseRefName": "main",
+            "headRepositoryOwner": {"login": "someone"}}}}}) if what == "graphql update state" \
+            else FakeGitHub.answer(fork, host, what, payload)
+        with mock.patch.object(ca, "send", fork):
+            ca.update_branch(REPO, "7")
+        self.assertEqual(fork.calls[1][0], "GET repos/octo/direct-repo/compare/main...someone%3Afeature")
 
     def test_row_values(self):
         pr = {"isDraft": False, "autoMergeRequest": None, "author": {"login": "octocat"}}
@@ -253,7 +440,7 @@ class Test(unittest.TestCase):
         # an item in the menu bar.
         self.notified, self.menubar = mock.Mock(return_value=True), mock.Mock()
         with tempfile.TemporaryDirectory() as d, mock.patch.object(ca, "CONFIG", config or f"{d}/s.json"), \
-                mock.patch.object(ca, "gh", fake), mock.patch.object(tk.Misc, "mainloop", drive), \
+                mock.patch.object(ca, "send", fake), mock.patch.object(tk.Misc, "mainloop", drive), \
                 mock.patch.object(ca, "notify", self.notified), mock.patch.object(ca, "MenuBar", self.menubar):
             ca.gui(["octo/direct-repo"], mode, interval)
 
@@ -270,7 +457,7 @@ class Test(unittest.TestCase):
         return menu, states
 
     def test_window_marks_and_clears_without_merging(self):
-        fake = StatefulGh(reactions=THUMBS, auto={"enabledAt": AFTER})
+        fake = StatefulGitHub(reactions=THUMBS, auto={"enabledAt": AFTER})
 
         def check(root, tree, buttons, wait_for):
             wait_for("Thumbs up")
@@ -283,7 +470,7 @@ class Test(unittest.TestCase):
 
         self.window(fake, check)
         # Cancelling the queued auto-merge is the only `gh pr merge`: neither refresh started one.
-        self.assertEqual(fake.merges(), [("pr", "merge", "7", "-R", REPO, "--disable-auto")])
+        self.assertEqual(fake.merges(), [cancelled()])
         self.assertEqual(fake.labels, [])
 
     def test_menu_guards_read_the_verdict_not_the_label(self):
@@ -294,18 +481,18 @@ class Test(unittest.TestCase):
             self.assertEqual((states["Allow merge"], states["Don't merge"], states["Merge now…"]),
                              ("normal", "disabled", "disabled"))
 
-        self.window(FakeGh(reactions=THUMBS, labels=["do-not-merge"]), held)
+        self.window(FakeGitHub(reactions=THUMBS, labels=["do-not-merge"]), held)
 
         def conflicting(root, tree, buttons, wait_for):
             wait_for("Merge conflict")
             _, states = self.menu_for(root, tree)
             self.assertEqual((states["Merge now…"], states["Allow merge"]), ("disabled", "disabled"))
 
-        self.window(FakeGh(mergeable="CONFLICTING"), conflicting)
+        self.window(FakeGitHub(mergeable="CONFLICTING"), conflicting)
 
     def test_merge_now_skips_held_and_conflicting_prs(self):
         held = {"number": 8, "title": "held", "labels": [{"name": "do-not-merge"}]}
-        fake = FakeGh(reactions=THUMBS, more=[held, {"number": 9, "title": "conflicting", "mergeable": "CONFLICTING"}])
+        fake = FakeGitHub(reactions=THUMBS, more=[held, {"number": 9, "title": "conflicting", "mergeable": "CONFLICTING"}])
 
         def check(root, tree, buttons, wait_for):
             wait_for("Thumbs up")
@@ -354,21 +541,21 @@ class Test(unittest.TestCase):
                 self.assertEqual(extras(), {"notify": on, "menubar": True}, bad)
 
     def leaving_gh(self, **kwargs):
-        """A FakeGh whose PRs numbered in its .merged have left the open list, and are merged when asked about."""
-        class Gh(FakeGh):
+        """A FakeGitHub whose PRs numbered in its .merged have left the open list, and are merged when asked about."""
+        class Gone(FakeGitHub):
             merged = ()
 
-            def __call__(self, *args, cwd=None):
-                r = super().__call__(*args, cwd=cwd)
-                if not r.returncode and args[:2] == ("pr", "list"):
-                    r.stdout = json.dumps([pr for pr in json.loads(r.stdout) if pr["number"] not in self.merged])
-                elif not r.returncode and args[:2] == ("pr", "view") and "state" in args[-1]:
-                    number = int(args[2])
-                    r.stdout = json.dumps({"state": "MERGED" if number in self.merged else "CLOSED",
-                                           "title": f"title {number}", "number": number})
-                return r
+            def open_prs(self):
+                return [pr for pr in super().open_prs() if pr["number"] not in self.merged]
 
-        return Gh(**kwargs)
+            def answer(self, host, what, payload):
+                if what == "graphql pr state":
+                    number = payload["number"]
+                    self.states = {number: {"state": "MERGED" if number in self.merged else "CLOSED",
+                                            "title": f"title {number}", "number": number}}
+                return super().answer(host, what, payload)
+
+        return Gone(**kwargs)
 
     def logged(self, root, text):
         """Pump the window until its activity log has text."""
@@ -377,7 +564,7 @@ class Test(unittest.TestCase):
     def test_window_notifies_of_changes_in_the_kinds_switched_on(self):
         conflicting = {"number": 8, "mergeable": "CONFLICTING"}
         fake = self.leaving_gh(reactions=THUMBS, more=[conflicting])
-        asked = lambda: [args for args, _ in fake.calls if args[:2] == ("pr", "view") and "state" in args[-1]]
+        asked = lambda: [payload for what, payload in fake.calls if what == "graphql pr state"]
 
         def check(root, tree, buttons, wait_for):
             app, sent = root.app, self.notified
@@ -404,7 +591,7 @@ class Test(unittest.TestCase):
             sent.return_value = False  # this one can't be posted
             app.refresh(REPO)
             self.assertEqual(sent.call_args_list[1:], [mock.call("Merged #8", "octo/direct-repo · title 8")])
-            self.assertEqual([args[2] for args in asked()], ["8"])
+            self.assertEqual([payload["number"] for payload in asked()], [8])
             self.logged(root, "octo/direct-repo can't notify: Merged #8 · title 8")
 
             # A poll that began before the one last compared is too old to compare: #8 isn't back, to merge again.
@@ -465,7 +652,7 @@ class Test(unittest.TestCase):
             self.assertEqual(app.fitted, [])
             self.assertFalse(app.stats.winfo_ismapped())
 
-        self.window(FakeGh(reactions=THUMBS), check)
+        self.window(FakeGitHub(reactions=THUMBS), check)
 
     def test_menu_bar_words(self):
         self.assertEqual(ca.MenuBar.words(0, 0, 0), ("", "prherd: 0 ready to merge, 0 need attention, 0 merged today",
@@ -525,7 +712,7 @@ class Test(unittest.TestCase):
                 item.close.assert_called_once_with()
                 self.assertEqual((app.status, app.menubar, saved()), (None, False, False))
 
-        self.window(FakeGh(reactions=THUMBS), check)
+        self.window(FakeGitHub(reactions=THUMBS), check)
 
     def test_menu_bar_without_objective_c_makes_nothing(self):
         import ctypes
@@ -546,7 +733,7 @@ class Test(unittest.TestCase):
         self.assertEqual(bar.post.call_args_list, [mock.call("poll"), mock.call("quit")])
         self.assertEqual(ca.MenuBar.ACTIONS[:2], ("ready", "attention"))  # the counts that open a view: both are views
         self.assertLessEqual(set(ca.MenuBar.ACTIONS[:2]), set(ca.VIEWS))
-        fake = FakeGh(reactions=THUMBS)
+        fake = FakeGitHub(reactions=THUMBS)
 
         def check(root, tree, buttons, wait_for):
             app = root.app
@@ -554,7 +741,7 @@ class Test(unittest.TestCase):
             with mock.patch.object(ca.sys, "platform", "darwin"):
                 app.set_menubar(True)
             post, item = self.menubar.call_args.args[0], self.menubar.return_value
-            polls = lambda: sum(args[:2] == ("pr", "list") for args, _ in fake.calls)
+            polls = lambda: sum(what == "graphql list" for what, _ in fake.calls)
             # The window's side: post() is called inside Cocoa, so it only queues. drain() does the rest.
             before = polls()
             for action in ("merging", "poll", "no such action"):
@@ -598,7 +785,7 @@ class Test(unittest.TestCase):
 
         with mock.patch.object(ca, "system_dark", lambda root: next(system, True)), \
                 mock.patch.object(ca, "theme", side_effect=lambda root, dark, appearance: themed.append(dark)):
-            self.window(FakeGh(), check, interval=1)
+            self.window(FakeGitHub(), check, interval=1)
         self.assertEqual(themed, [False, True])
 
     def test_system_dark_falls_back_to_defaults(self):
@@ -626,15 +813,15 @@ class Test(unittest.TestCase):
 
     def test_merge_mode_is_asked_at_merge_time(self):
         # GUI: repo removed or Auto-merge unticked while this poll was running.
-        fake = FakeGh(reactions=THUMBS)
-        with mock.patch.object(ca, "gh", fake):
+        fake = FakeGitHub(reactions=THUMBS)
+        with mock.patch.object(ca, "send", fake):
             rows = ca.poll(REPO, lambda _: None, lambda: None)
         self.assertEqual(rows[0][1], "👍")
         self.assertEqual(fake.merges(), [])
 
     def test_impersonator_does_not_merge(self):
         # Codex's login on another account: only the id counts.
-        fake = FakeGh(reactions=[dict(THUMBS[0], user=dict(BOT, id=1))],
+        fake = FakeGitHub(reactions=[dict(THUMBS[0], user=dict(BOT, id=1))],
                       comments=[dict(receipt(), user=dict(BOT, id=1))])
         _, log = run(fake)
         self.assertIn("#7: no 👍 or clean review yet", log)
@@ -642,33 +829,33 @@ class Test(unittest.TestCase):
 
     def test_clean_comment_on_current_head_merges(self):
         for c in (receipt(), receipt(HEAD, body=CLEAN.replace("'", "’"))):
-            fake = FakeGh(comments=[c])
+            fake = FakeGitHub(comments=[c])
             rows, _ = run(fake)
             self.assertEqual(rows[0][1], "no major issues")
             self.assertEqual(len(fake.merges()), 1)
 
     def test_clean_comment_on_stale_head_does_not_merge(self):
-        fake = FakeGh(comments=[receipt("0123456789")])
+        fake = FakeGitHub(comments=[receipt("0123456789")])
         rows, _ = run(fake)
         self.assertIsNone(rows[0][1])
         self.assertEqual(fake.merges(), [])
 
     def test_signals_older_than_the_push_do_not_merge(self):
         # Pushed after Codex's go-ahead: a 👍 or a receipt whose short hash a crafted commit shares.
-        fake = FakeGh(reactions=[dict(THUMBS[0], created_at=BEFORE)], comments=[receipt(at=BEFORE)])
+        fake = FakeGitHub(reactions=[dict(THUMBS[0], created_at=BEFORE)], comments=[receipt(at=BEFORE)])
         rows, _ = run(fake)
         self.assertIsNone(rows[0][1])
         self.assertEqual(fake.merges(), [])
 
     def test_no_push_time_means_no_go_ahead(self):
-        fake = FakeGh(reactions=THUMBS, comments=[receipt()], suites=())
+        fake = FakeGitHub(reactions=THUMBS, comments=[receipt()], suites=())
         rows, _ = run(fake)
         self.assertIsNone(rows[0][1])
         self.assertEqual(fake.merges(), [])
 
     def test_force_push_after_go_ahead_voids_it(self):
         # Head force-pushed back to an older commit whose check suites predate the 👍.
-        fake = FakeGh(reactions=THUMBS, comments=[receipt()], suites=(BEFORE,),
+        fake = FakeGitHub(reactions=THUMBS, comments=[receipt()], suites=(BEFORE,),
                       timeline=[{"event": "committed"},
                                 {"event": "head_ref_force_pushed", "created_at": "2026-10-26T12:00:00Z"}])
         rows, _ = run(fake)
@@ -678,11 +865,11 @@ class Test(unittest.TestCase):
     def test_only_codex_review_receipts_count(self):
         reply = "Sure! Codex Review: Didn't find any major issues.\n**Reviewed commit:** `{}`"
         for c in (receipt(body=reply), receipt(HEAD[:7])):  # free-text reply; hash too short
-            rows, _ = run(FakeGh(comments=[c]))
+            rows, _ = run(FakeGitHub(comments=[c]))
             self.assertIsNone(rows[0][1])
 
     def test_conflict_is_commented_once_per_head_and_not_merged(self):
-        fake = FakeGh(reactions=THUMBS, mergeable="CONFLICTING")
+        fake = FakeGitHub(reactions=THUMBS, mergeable="CONFLICTING")
         rows, log = run(fake)
         self.assertEqual(rows[0][1], "merge conflict")
         self.assertEqual(fake.merges(), [])
@@ -692,43 +879,33 @@ class Test(unittest.TestCase):
         self.assertNotIn("@codex", body)
         self.assertIn("#7: merge conflict; commented on the PR", log)
         # Already flagged for this head (e.g. before a restart): no second comment.
-        fake = FakeGh(mergeable="CONFLICTING", comments=[{"user": ME, "body": body}])
+        fake = FakeGitHub(mergeable="CONFLICTING", comments=[{"user": ME, "body": body}])
         _, log = run(fake)
         self.assertEqual(fake.comments_posted(), [])
         self.assertIn("#7: merge conflict; already commented", log)
         # Someone else planting the marker doesn't silence the notice.
-        fake = FakeGh(mergeable="CONFLICTING", comments=[{"user": BOT, "body": body}])
+        fake = FakeGitHub(mergeable="CONFLICTING", comments=[{"user": BOT, "body": body}])
         run(fake)
         self.assertEqual(len(fake.comments_posted()), 1)
 
     def test_conflict_commented_even_when_not_merging(self):
-        fake = FakeGh(mergeable="CONFLICTING")
-        with mock.patch.object(ca, "gh", fake):
+        fake = FakeGitHub(mergeable="CONFLICTING")
+        with mock.patch.object(ca, "send", fake):
             rows = ca.poll(REPO, lambda _: None, lambda: None)
         self.assertEqual(rows[0][1], "merge conflict")
         self.assertEqual(len(fake.comments_posted()), 1)
 
     def test_unknown_mergeability_takes_the_normal_path(self):
-        fake = FakeGh(reactions=THUMBS, mergeable="UNKNOWN")
+        fake = FakeGitHub(reactions=THUMBS, mergeable="UNKNOWN")
         rows, _ = run(fake)
         self.assertEqual(rows[0][1], "👍")
         self.assertEqual((len(fake.merges()), fake.comments_posted()), (1, []))
-
-    def answering(self, answers):
-        """A gh for calls FakeGh has no answer to: {words in the call: (exit code, output)}, first match wins."""
-        def fake(*args, cwd=None):
-            fake.calls.append(args)
-            code, out = next((a for words, a in answers.items() if words in " ".join(args)), (0, ""))
-            return subprocess.CompletedProcess(args, code, out, "")
-
-        fake.calls = []
-        return fake
 
     def test_verdict_detail_times(self):
         pr, mid = {"number": 7, "headRefOid": HEAD}, "2026-10-26T11:20:00Z"  # mid: after the push, before AFTER
 
         def detail(**gh):
-            with mock.patch.object(ca, "gh", FakeGh(**gh)):
+            with mock.patch.object(ca, "send", FakeGitHub(**gh)):
                 d = ca.verdict_detail(REPO, pr)
                 self.assertEqual(ca.verdict(REPO, pr), d["verdict"])
             return d
@@ -752,19 +929,19 @@ class Test(unittest.TestCase):
 
     def test_poll_stores_details_for_looked_up_prs(self):
         held = {"number": 8, "labels": [{"name": "do-not-merge"}]}
-        gh = lambda: FakeGh(reactions=THUMBS, more=[held, {"number": 9, "mergeable": "CONFLICTING"}])
+        gh = lambda: FakeGitHub(reactions=THUMBS, more=[held, {"number": 9, "mergeable": "CONFLICTING"}])
         plain, plain_log = run(gh())
         details, logs = {}, []
-        with mock.patch.object(ca, "gh", gh()):
+        with mock.patch.object(ca, "send", gh()):
             rows = ca.poll(REPO, logs.append, lambda: "", details)
         self.assertEqual((rows, "\n".join(logs)), (plain, plain_log))  # asking for details changes nothing else
         self.assertEqual(details, {7: {"verdict": "👍", "pushed": PUSHED, "cleared_at": AFTER, "reviewing_at": None}})
         details = {}
-        with mock.patch.object(ca, "gh", FakeGh(fail=["api"])):
+        with mock.patch.object(ca, "send", FakeGitHub(fail=["^GET"])):
             rows = ca.poll(REPO, lambda _: None, lambda: None, details)
         self.assertEqual((rows[0][1], details), ("?", {}))
         details = {}
-        with mock.patch.object(ca, "gh", FakeGh()):  # looked up, with nothing found: still stored
+        with mock.patch.object(ca, "send", FakeGitHub()):  # looked up, with nothing found: still stored
             ca.poll(REPO, lambda _: None, lambda: None, details)
         self.assertEqual(details, {7: {"verdict": None, "pushed": PUSHED, "cleared_at": None, "reviewing_at": None}})
 
@@ -855,55 +1032,33 @@ class Test(unittest.TestCase):
         self.assertEqual(ca.timeline({"number": 7}, None, {"verdict": None, "pushed": None, "cleared_at": None,
                                                            "reviewing_at": None}), [])
 
-    def test_gh_version(self):
-        real = "gh version 2.63.2 (2025-01-10)\nhttps://github.com/cli/cli/releases/tag/v2.63.2\n"
-        self.assertEqual(ca.gh_version(real), (2, 63, 2))
-        self.assertEqual(ca.gh_version("gh version 2.62.0 (demo)"), (2, 62, 0))
-        self.assertEqual(ca.gh_version("gh version 2.48"), (2, 48))
-        self.assertEqual(ca.gh_version("gh version 2.90.0-rc.1 (2026-01-01)"), (2, 90, 0))
-        for junk in ("", None, "git version 2.47.0", "gh: command not found"):
-            self.assertIsNone(ca.gh_version(junk))
-        self.assertGreaterEqual((2, 48, 0), ca.GH_MIN)
-        self.assertLess((2, 47, 9), ca.GH_MIN)
-
     def test_setup_checks(self):
-        signed_in = "github.com\n  ✓ Logged in to github.com account octocat (keyring)\n  - Active account: true\n"
-
-        def checks(answers):
-            fake = self.answering(answers)
-            with mock.patch.object(ca, "gh", fake):
-                return ca.setup_checks(), fake.calls
-
-        result, calls = checks({"--version": (0, "gh version 2.63.2 (2025-01-10)\n"), "auth status": (0, signed_in)})
-        self.assertEqual(result, [(True, "GitHub CLI installed", "gh 2.63.2"), (True, "Signed in", "octocat")])
-        self.assertEqual(calls, [("--version",), ("auth", "status")])
-        result, _ = checks({"--version": (0, "gh version 2.48.0 (2024-04-17)\n"), "auth status": (0, "")})
-        self.assertEqual(result, [(True, "GitHub CLI installed", "gh 2.48.0"), (True, "Signed in", "")])
-        result, _ = checks({"--version": (0, "gh version 2.47.0 (2024-04-03)\n"),
-                            "auth status": (1, "You are not logged into any GitHub hosts.")})
-        self.assertEqual(result, [(False, "GitHub CLI installed", "gh 2.47.0 is too old; prherd needs 2.48 or newer"),
-                                  (False, "Signed in", "run `gh auth login` in a terminal")])
-        result, _ = checks({"--version": (0, "something else"), "auth status": (0, signed_in)})
-        self.assertEqual(result[0], (False, "GitHub CLI installed", "couldn't read gh's version"))
-        result, _ = checks({"--version": (1, "gh version 2.63.2")})  # e.g. timed out
-        self.assertFalse(result[0][0])
-        missing = [(False, "GitHub CLI installed", "gh not found; install it from cli.github.com"),
-                   (False, "Signed in", "needs gh")]
-        with mock.patch.object(ca, "gh", side_effect=FileNotFoundError(2, "No such file or directory", "gh")):
-            self.assertEqual(ca.setup_checks(), missing)
-        with mock.patch.object(ca, "GH", os.path.join(tempfile.gettempdir(), "no-such-dir", "gh")):  # the real helper
-            self.assertEqual(ca.setup_checks(), missing)
+        fake = FakeGitHub()
+        with mock.patch.object(ca, "send", fake):
+            self.assertEqual(ca.setup_checks(), [(True, "Signed in to GitHub", "watcher")])
+            self.assertEqual(ca.setup_checks("ghe.example"), [(False, "Signed in to GitHub", "sign in below")])
+            with mock.patch.dict(os.environ, {"GH_ENTERPRISE_TOKEN": "t"}):
+                self.assertEqual(ca.setup_checks("ghe.example"), [(True, "Signed in to GitHub", "watcher on ghe.example")])
+        self.assertEqual(fake.calls, [("GET user", None), ("GET user", None)])  # no token for ghe.example: not asked
+        refused = FakeGitHub()
+        refused.answer = lambda *_: response(401, {"message": "Bad credentials"})
+        with mock.patch.object(ca, "send", refused), mock.patch.object(ca, "REJECTED", set()):
+            self.assertEqual(ca.setup_checks(), [(False, "Signed in to GitHub",
+                                                  "GitHub refused $GH_TOKEN; set it to a working token")])
+        with mock.patch.object(ca, "send", FakeGitHub(fail=["GET user"])):
+            self.assertEqual(ca.setup_checks(), [(False, "Signed in to GitHub",
+                                                  "couldn't check: HTTP 422: boom (https://api.github.com/user)")])
 
     def test_pr_state(self):
         merged = {"state": "MERGED", "mergedAt": AFTER, "title": "t", "number": 7}
-        fake = self.answering({"pr view": (0, json.dumps(merged))})
-        with mock.patch.object(ca, "gh", fake):
+        fake = FakeGitHub(states={7: merged})
+        with mock.patch.object(ca, "send", fake):
             self.assertEqual(ca.pr_state(REPO, 7), merged)
-        self.assertEqual(fake.calls, [("pr", "view", "7", "-R", REPO, "--json", "state,mergedAt,title,number")])
-        for broken in ((1, "no pull requests found"), (0, "not json"), (0, "[]")):
-            with mock.patch.object(ca, "gh", self.answering({"pr view": broken})):
+        self.assertEqual(fake.calls, [("graphql pr state", {"owner": "octo", "name": "direct-repo", "number": 7})])
+        for broken in (FakeGitHub(fail=["pr state"]), FakeGitHub(states={7: None})):
+            with mock.patch.object(ca, "send", broken):
                 self.assertIsNone(ca.pr_state(REPO, 7))
-        with mock.patch.object(ca, "gh", side_effect=FileNotFoundError("gh")):
+        with mock.patch.object(ca, "send", mock.Mock(side_effect=ca.GitHubError("can't reach api.github.com"))):
             self.assertIsNone(ca.pr_state(REPO, 7))
 
     def notice_prs(self, verdicts):
@@ -975,12 +1130,12 @@ class Test(unittest.TestCase):
         self.assertEqual(ca.notices(REPO, before, rows, {}, state),
                          [("merged", "Merged #7", "octo/direct-repo · renamed since")])
         self.assertEqual(asked, [(REPO, 7), (REPO, 8), (REPO, 9)])  # only the PRs that left the list
-        # By default it asks gh, and falls back on the title it last saw.
-        fake = self.answering({"pr view": (0, json.dumps({"state": "MERGED", "mergedAt": AFTER, "number": 7}))})
-        with mock.patch.object(ca, "gh", fake):
+        # By default it asks GitHub, and falls back on the title it last saw.
+        fake = FakeGitHub(states={7: {"state": "MERGED", "mergedAt": AFTER, "number": 7}})
+        with mock.patch.object(ca, "send", fake):
             self.assertEqual(ca.notices(REPO, {7: before[7]}, [], {}),
                              [("merged", "Merged #7", "octo/direct-repo · title 7")])
-        self.assertEqual(fake.calls[0][:5], ("pr", "view", "7", "-R", REPO))
+        self.assertEqual(fake.calls, [("graphql pr state", {"owner": "octo", "name": "direct-repo", "number": 7})])
 
     def test_checked_notify(self):
         on = dict.fromkeys(ca.NOTIFY_KINDS, True)
@@ -1120,79 +1275,247 @@ class Test(unittest.TestCase):
             winreg.OpenKey.side_effect = PermissionError(13, "Access is denied")
             self.assertEqual(ca.login_item(True), "open at login FAILED: [Errno 13] Access is denied")
 
-    def test_demo_gh_answers_the_new_calls(self):
-        demo = str(pathlib.Path(__file__).with_name("scripts") / "demo-gh" / "gh")
-        ask = lambda *args: subprocess.run([ca.sys.executable, demo, *args], capture_output=True, text=True,
-                                           env=dict(os.environ, DEMO_GH_LOG=os.devnull))
-        self.assertGreaterEqual(ca.gh_version(ask("--version").stdout), ca.GH_MIN)
-        with mock.patch.object(ca, "gh", lambda *args, cwd=None: ask(*args)):
-            self.assertEqual(ca.setup_checks(),
-                             [(True, "GitHub CLI installed", "gh 2.62.0"), (True, "Signed in", "demo")])
-            repo = "github.com/octo-org/storefront"
-            self.assertEqual(ca.pr_state(repo, 214), {"state": "OPEN", "mergedAt": None, "number": 214,
-                                                      "title": "Checkout: remember the last shipping address"})
-            self.assertEqual(ca.pr_state(repo, 1)["state"], "MERGED")  # not in its open list
-        # $DEMO_GH_GONE takes PRs out of the open list: they merged, and keep their titles.
-        gone = lambda *args: subprocess.run([ca.sys.executable, demo, *args], capture_output=True, text=True,
-                                            env=dict(os.environ, DEMO_GH_LOG=os.devnull, DEMO_GH_GONE="211,41"))
-        with mock.patch.object(ca, "gh", lambda *args, cwd=None: gone(*args)):
-            listed = ca.gh_json("pr", "list", "-R", repo, "--json", "number")
-            self.assertEqual([pr["number"] for pr in listed], [214, 213, 208])
-            self.assertEqual(ca.pr_state(repo, 211), {"state": "MERGED", "mergedAt": "2026-11-09T14:08:00Z",
-                                                      "number": 211, "title": "Bump actions/checkout from 4 to 5"})
-
     def test_modes(self):
-        thumbs = THUMBS
-        admin, force = FakeGh(reactions=thumbs), FakeGh(reactions=thumbs)
-        run(admin, "admin")
+        admin, force = FakeGitHub(reactions=THUMBS, status="BLOCKED"), FakeGitHub(reactions=THUMBS)
+        _, log = run(admin, "admin")
         run(force, "force")
-        self.assertIn("--admin", admin.merges()[0])
-        self.assertNotIn("--auto", admin.merges()[0])
-        self.assertNotIn("--admin", force.merges()[0])
-        self.assertNotIn("--auto", force.merges()[0])
+        # Both merge now, pinned to the head the poll saw; neither queues. Admin gets past branch protection.
+        self.assertEqual((admin.merges(), force.merges()), ([merged()], [merged()]))
+        self.assertIn("#7: merged now (admin)", log)
+        blocked = FakeGitHub(reactions=THUMBS, status="BLOCKED")
+        _, log = run(blocked, "force")
+        self.assertEqual(blocked.merges(), [])
+        self.assertIn("#7: MERGE FAILED: not mergeable: the base branch policy prohibits the merge", log)
+        for mode in ("force", "admin"):  # a conflict stops even an admin
+            fake = FakeGitHub(reactions=THUMBS, status="DIRTY")
+            _, log = run(fake, mode)
+            self.assertEqual(fake.merges(), [])
+            self.assertIn("MERGE FAILED: not mergeable: the merge commit cannot be cleanly created", log)
+        behind = FakeGitHub(reactions=THUMBS, status="BEHIND")
+        _, log = run(behind, "admin")
+        self.assertEqual(behind.merges(), [merged()])
+
+    def test_queue_merges_at_once_when_nothing_is_pending(self):
+        for status in ("CLEAN", "HAS_HOOKS", "UNSTABLE"):  # as gh pr merge --auto did: auto-merge has nothing to wait for
+            fake = FakeGitHub(reactions=THUMBS, status=status)
+            _, log = run(fake)
+            self.assertEqual(fake.merges(), [merged()], status)
+            self.assertIn("#7: merged now (checks already passed)", log)
+
+    def test_merge_queue(self):
+        # A base branch that requires a merge queue: Queue and Force join it; only Admin merges past it.
+        for mode, says in (("", "merge queued behind required checks"),
+                           ("force", "not merged — will be added to the merge queue for main when ready")):
+            fake = FakeGitHub(reactions=THUMBS, queue=True, status="CLEAN")
+            _, log = run(fake, mode)
+            self.assertEqual(fake.merges(), [queued()], mode)
+            self.assertIn(f"#7: {says}", log)
+        fake = FakeGitHub(reactions=THUMBS, queue=True)
+        run(fake, "admin")
+        self.assertEqual(fake.merges(), [merged()])
+        # Already in it: nothing to do. An older GitHub Enterprise Server without merge queues is asked again.
+        fake = FakeGitHub(reactions=THUMBS)
+        fake.answer = lambda host, what, payload: response(200, {"data": {"repository": {"pullRequest": {
+            "id": "PR_7", "state": "OPEN", "mergeStateStatus": "BLOCKED", "baseRefName": "main", "isInMergeQueue": True,
+            "isMergeQueueEnabled": True}}}}) if what == "graphql merge state" else FakeGitHub.answer(fake, host, what, payload)
+        for mode, says in (("", "merge queued behind required checks"), ("force", "not merged — already in the merge queue")):
+            _, log = run(fake, mode)
+            self.assertIn(f"#7: {says}", log)
+        self.assertEqual(fake.merges(), [])
+        old = FakeGitHub(reactions=THUMBS)
+        old.answer = lambda host, what, payload: response(200, {"errors": [
+            {"message": "Field 'isInMergeQueue' doesn't exist on type 'PullRequest'"}]}) \
+            if what == "graphql merge state" and "isInMergeQueue" in old.last else FakeGitHub.answer(old, host, what, payload)
+        send = old.__call__
+        old_send = lambda method, url, body=None, headers=None: (setattr(old, "last", (body or b"").decode()),
+                                                                  send(method, url, body, headers))[1]
+        with mock.patch.object(ca, "send", old_send):
+            logs = []
+            ca.poll(REPO, logs.append, lambda: "")
+        self.assertEqual([what for what, _ in old.calls].count("graphql merge state"), 2)
+        self.assertEqual(old.merges(), [queued()])
 
     def test_auto_fallback_only_on_auto_merge_error(self):
-        thumbs = THUMBS
-        fake = FakeGh(reactions=thumbs, merge=(1, "auto merge is not allowed for this repository"))
+        fake = FakeGitHub(reactions=THUMBS, auto_error="Auto merge is not allowed for this repository")
         _, log = run(fake)
-        self.assertEqual(len(fake.merges()), 2)
-        self.assertNotIn("--auto", fake.merges()[1])
-        fake = FakeGh(reactions=thumbs, merge=(1, "merge conflict"))
+        self.assertEqual(fake.merges(), [queued(), merged()])  # refused, then merged at once, still pinned
+        self.assertIn("#7: merged now (auto-merge unavailable)", log)
+        fake = FakeGitHub(reactions=THUMBS, auto_error="Pull request is in clean status")  # names no auto-merge
         _, log = run(fake)
-        self.assertEqual(len(fake.merges()), 1)
-        self.assertIn("MERGE FAILED: merge conflict", log)
+        self.assertEqual(fake.merges(), [queued()])
+        self.assertIn("MERGE FAILED: GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)", log)
+        # Merging now after the fallback still stops where gh pr merge would have.
+        fake = FakeGitHub(reactions=THUMBS, auto_error="Auto merge is not allowed for this repository", status="BLOCKED")
+        _, log = run(fake)
+        self.assertEqual(fake.merges(), [queued()])
+        self.assertIn("MERGE FAILED: not mergeable: the base branch policy prohibits the merge", log)
 
-    def test_not_merged_unless_gh_says_so(self):
-        fake = FakeGh(reactions=THUMBS, merge=(0, "enabled auto-merge"))
+    def test_head_commit_guard(self):
+        # Someone pushed since the poll: GitHub refuses the pinned merge, and nothing merges.
+        fake = FakeGitHub(reactions=THUMBS, merge=(409, {"message": "Head branch was modified. Review and try the merge again."}))
+        _, log = run(fake, "force")
+        self.assertEqual(fake.merges(), [merged()])
+        self.assertIn("#7: MERGE FAILED: HTTP 409: Head branch was modified. Review and try the merge again. "
+                      "(https://api.github.com/repos/octo/direct-repo/pulls/7/merge)", log)
+
+    def test_not_merged_unless_github_says_so(self):
+        fake = FakeGitHub(reactions=THUMBS, merge=(200, {"merged": False, "message": "enabled auto-merge"}))
         _, log = run(fake, "force")
         self.assertIn("not merged — enabled auto-merge", log)
+        fake = FakeGitHub(reactions=THUMBS)
+        fake.answer = lambda host, what, payload: response(200, {"data": {"repository": {"pullRequest": {
+            "id": "PR_7", "state": "MERGED", "mergeStateStatus": "UNKNOWN", "baseRefName": "main"}}}}) \
+            if what == "graphql merge state" else FakeGitHub.answer(fake, host, what, payload)
+        _, log = run(fake)
+        self.assertIn("#7: not merged — already merged", log)
+        self.assertEqual(fake.merges(), [])
 
     def test_failures_are_logged_and_retried(self):
-        rows, log = run(FakeGh(fail=["pr list"]))
+        rows, log = run(FakeGitHub(fail=["graphql list"]))
         self.assertIsNone(rows)
-        self.assertIn("failed to list open PRs; retrying", log)
-        _, log = run(FakeGh(fail=["api"]))
+        self.assertIn("failed to list open PRs; retrying (GraphQL: boom)", log)
+        _, log = run(FakeGitHub(fail=["^GET"]))
         self.assertIn("#7: failed to fetch Codex reactions/comments; retrying", log)
 
-    def test_gh_timeout_is_a_gh_failure(self):
-        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("gh", 120)):
-            r = ca.gh("pr", "list")
-        self.assertEqual((r.returncode, r.stderr), (1, "gh timed out after 120s"))
+    def test_listing_pages_and_names_apps_as_gh_did(self):
+        fake = FakeGitHub()
+        first = [dict(fake.pr(7), number=n, id=f"PR_{n}") for n in (9, 8)]
+        bot = dict(fake.pr(7), author={"login": "dependabot", "__typename": "Bot"})
 
-    def test_gh_spawns_without_fork(self):  # a forked child prints macOS MallocStackLogging noise
-        with mock.patch.object(ca, "GH", "/bin/echo"), mock.patch("os.posix_spawn", wraps=os.posix_spawn) as spawn:
-            r = ca.gh("hi")
-        self.assertEqual(r.stdout, "hi\n")
-        spawn.assert_called_once()
+        def answer(host, what, payload):
+            if what != "graphql list":
+                return FakeGitHub.answer(fake, host, what, payload)
+            page = ({"pageInfo": {"hasNextPage": True, "endCursor": "c1"}, "nodes": first} if not payload["after"] else
+                    {"pageInfo": {"hasNextPage": False, "endCursor": "c2"}, "nodes": [bot, {**fake.pr(7), "author": None}]})
+            return response(200, {"data": {"repository": {"pullRequests": page}}})
 
-    def test_gh_found_outside_path(self):  # opened from Finder, PATH lacks Homebrew
-        with mock.patch("shutil.which", return_value=None), \
-                mock.patch("os.access", side_effect=lambda p, _: p == "/usr/local/bin/gh"):
-            self.assertEqual(ca.find_gh(), "/usr/local/bin/gh")
-        with mock.patch("shutil.which", return_value=None), mock.patch("os.access", return_value=False):
-            self.assertEqual(ca.find_gh(), "gh")  # so the error names it
-        with mock.patch("shutil.which", return_value="bin/gh"):
-            self.assertEqual(ca.find_gh(), os.path.abspath("bin/gh"))  # PATH wins, made absolute
+        fake.answer = answer
+        with mock.patch.object(ca, "send", fake):
+            prs = ca.open_prs(REPO)
+        self.assertEqual([pr["number"] for pr in prs], [9, 8, 7, 7])
+        self.assertEqual([payload["after"] for what, payload in fake.calls], [None, "c1"])
+        self.assertEqual([pr["author"]["login"] for pr in prs], ["octocat", "octocat", "app/dependabot", ""])
+        self.assertEqual(prs[0]["labels"], [])
+
+    def test_rate_limits_are_waited_out_then_held(self):
+        answers = [response(429, {"message": "slow down"}, {"retry-after": "3"}),
+                   response(403, {"message": "You have exceeded a secondary rate limit"}),
+                   response(200, ME)]
+        sent = []
+        send = lambda method, url, body=None, headers=None: sent.append(headers) or answers.pop(0)
+        with mock.patch.object(ca, "send", send), mock.patch.object(ca.time, "sleep") as slept:
+            self.assertEqual(ca.rest("github.com", "GET", "user"), ME)
+        self.assertEqual(slept.call_args_list, [mock.call(3), mock.call(60)])  # retry-after, then a minute
+        self.assertEqual(sent[0]["Authorization"], "Bearer test-token")
+        # Out of requests for the hour: not waited out in place, but held, so nothing asks again until the reset.
+        reset = int(time.time()) + 1800
+        out = lambda *_: response(403, {"message": "API rate limit exceeded"},
+                                  {"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(reset)})
+        with mock.patch.object(ca, "send", out), mock.patch.object(ca.time, "sleep") as slept:
+            with self.assertRaisesRegex(ca.GitHubError, r"^rate limited by GitHub until \d\d:\d\d$"):
+                ca.rest("github.com", "GET", "user")
+            slept.assert_not_called()
+        with mock.patch.object(ca, "send", offline), self.assertRaisesRegex(ca.GitHubError, "rate limited"):
+            ca.rest("github.com", "GET", "user")  # held: not sent
+        # A refusal that isn't a rate limit fails at once.
+        with mock.patch.object(ca, "send", lambda *_: response(403, {"message": "Resource not accessible by integration"})), \
+                mock.patch.object(ca, "HELD", {}), mock.patch.object(ca.time, "sleep") as slept:
+            with self.assertRaisesRegex(ca.GitHubError, "HTTP 403: Resource not accessible by integration"):
+                ca.rest("github.com", "GET", "user")
+            slept.assert_not_called()
+
+    def test_missing_or_revoked_token(self):
+        told = []
+        ca.SIGNED_OUT.append(told.append)
+        with mock.patch.dict(os.environ, {"GH_TOKEN": ""}), mock.patch.object(ca, "send", offline):
+            with self.assertRaisesRegex(ca.Unauthorized, "^not signed in to github.com$"):
+                ca.rest("github.com", "GET", "user")  # nothing to send: nothing sent
+            rows, log = run(offline)
+            self.assertIsNone(rows)
+            self.assertIn("failed to list open PRs; retrying (not signed in to github.com)", log)
+        sent = []
+        revoked = lambda method, url, body=None, headers=None: sent.append(url) or response(401, {"message": "Bad credentials"})
+        with mock.patch.object(ca, "send", revoked):
+            for _ in range(3):  # said once, then not sent again: a poll every minute isn't a 401 every minute
+                with self.assertRaisesRegex(ca.Unauthorized, "GitHub rejected the sign-in for github.com; sign in again"):
+                    ca.rest("github.com", "GET", "user")
+        self.assertEqual((len(sent), told), (1, ["github.com"]))
+        # A saved sign-in GitHub refuses is forgotten.
+        os.environ["GH_TOKEN"] = ""
+        ca.save_signin("github.com", {"token": "saved", "via": "browser"})
+        self.assertEqual(ca.credentials("github.com"), "saved")
+        with mock.patch.object(ca, "send", revoked), self.assertRaises(ca.Unauthorized):
+            ca.rest("github.com", "GET", "user")
+        self.assertEqual((ca.credentials("github.com"), self.keychain), (None, {}))
+
+    def test_expiring_tokens_are_renewed(self):
+        os.environ["GH_TOKEN"] = ""
+        ca.save_signin("github.com", {"token": "old", "refresh": "r1", "expires": time.time() + 3600, "via": "browser"})
+        sent = []
+
+        def send(method, url, body=None, headers=None):
+            sent.append((url, body, (headers or {}).get("Authorization")))
+            if url.endswith("/login/oauth/access_token"):
+                return response(200, {"access_token": "new", "refresh_token": "r2", "expires_in": 28800})
+            return response(401 if headers["Authorization"] == "Bearer old" else 200, ME)
+
+        with mock.patch.object(ca, "send", send):
+            self.assertEqual(ca.rest("github.com", "GET", "user"), ME)  # refused, renewed, asked again
+        self.assertEqual([auth for _, _, auth in sent], ["Bearer old", None, "Bearer new"])
+        self.assertEqual(dict(ca.urllib.parse.parse_qsl(sent[1][1].decode())),
+                         {"client_id": ca.CLIENT_ID, "grant_type": "refresh_token", "refresh_token": "r1"})
+        self.assertEqual(ca.load_signin("github.com")["refresh"], "r2")
+        # About to expire: renewed before it's sent. A spent refresh token signs out.
+        ca.save_signin("github.com", {"token": "new", "refresh": "r2", "expires": time.time() + 10, "via": "browser"})
+        with mock.patch.object(ca, "send", lambda *_: response(200, {"error": "bad_refresh_token"})):
+            self.assertFalse(ca.refresh("github.com", "new"))
+        renewed = lambda *_: response(200, {"access_token": "newer", "expires_in": 28800})
+        with mock.patch.object(ca, "send", renewed):
+            self.assertEqual(ca.credentials("github.com"), "newer")
+
+    def test_send_names_what_went_wrong(self):
+        with mock.patch.object(ca.OPENER, "open", side_effect=TimeoutError()):
+            with self.assertRaisesRegex(ca.GitHubError, "^GitHub didn't answer in 120s$"):
+                SEND("GET", "https://api.github.com/user")
+        with mock.patch.object(ca.OPENER, "open", side_effect=ca.urllib.error.URLError("Name or service not known")):
+            with self.assertRaisesRegex(ca.GitHubError, "^can't reach api.github.com: Name or service not known$"):
+                SEND("GET", "https://api.github.com/user")
+        with mock.patch.object(ca.OPENER, "open") as opened:
+            SEND("GET", "https://api.github.com/user")
+        self.assertEqual(opened.call_args.kwargs, {"timeout": 120})
+        # A redirect to another host doesn't take the token with it.
+        handler = ca.SameHostRedirects()
+        req = ca.urllib.request.Request("https://api.github.com/a", headers={"Authorization": "Bearer t"})
+        same = handler.redirect_request(req, None, 302, "Found", {}, "https://api.github.com/b")
+        other = handler.redirect_request(req, None, 302, "Found", {}, "https://objects.example/b")
+        self.assertEqual((same.get_header("Authorization"), other.get_header("Authorization")), ("Bearer t", None))
+
+    def test_errors_read_as_gh_worded_them(self):
+        url = "https://api.github.com/repos/o/r"
+        self.assertEqual(ca.error_text(404, url, b'{"message": "Not Found"}'), f"HTTP 404: Not Found ({url})")
+        self.assertEqual(ca.error_text(502, url, b"<html>"), f"HTTP 502: Bad Gateway ({url})")
+        self.assertEqual(ca.error_text(422, url, b'{"message": "Validation Failed", "errors": [{"code": "already_exists"}]}'),
+                         f"HTTP 422: Validation Failed ({url}); already_exists")
+        with mock.patch.object(ca, "send", lambda *_: response(200, {"errors": [{"message": "a", "path": ["x", 0]},
+                                                                                 {"message": "b"}]})):
+            with self.assertRaises(ca.GitHubError) as e:
+                ca.graphql("github.com", "query{x}")
+        self.assertEqual((str(e.exception), e.exception.messages), ("GraphQL: a (x.0); b", ["a", "b"]))
+
+    def test_rest_listings_follow_every_page(self):
+        pages = {"https://api.github.com/repos/o/r/issues/7/comments?per_page=100":
+                 ([{"id": 1}], '<https://api.github.com/repositories/9/issues/7/comments?page=2>; rel="next", <x>; rel="last"'),
+                 "https://api.github.com/repositories/9/issues/7/comments?page=2": ([{"id": 2}], "")}
+        asked = []
+
+        def send(method, url, body=None, headers=None):
+            asked.append(url)
+            items, link = pages[url]
+            return response(200, items, {"link": link} if link else {})
+
+        with mock.patch.object(ca, "send", send):
+            self.assertEqual(ca.api("github.com", "repos/o/r/issues/7/comments?per_page=100"), [{"id": 1}, {"id": 2}])
+        self.assertEqual(asked, list(pages))
 
     def test_version(self):
         with self.assertRaises(SystemExit), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
@@ -1200,10 +1523,12 @@ class Test(unittest.TestCase):
         self.assertEqual(out.getvalue().strip(), f"prherd {ca.__version__}")
 
     def test_request_review_posts_comment(self):
-        fake = FakeGh()
-        with mock.patch.object(ca, "gh", fake):
+        fake = FakeGitHub()
+        with mock.patch.object(ca, "send", fake):
             self.assertEqual(ca.request_review(REPO, "7"), "asked Codex for a review")
-        self.assertEqual(fake.calls[0][0], ("pr", "comment", "7", "-R", REPO, "--body", "@codex review"))
+        self.assertEqual(fake.calls, [("POST repos/octo/direct-repo/issues/7/comments", {"body": "@codex review"})])
+        with mock.patch.object(ca, "send", FakeGitHub(fail=["comments"])):
+            self.assertTrue(ca.request_review(REPO, "7").startswith("review request FAILED: HTTP 422: boom"))
 
     def settle(self, root, done, what="the window never settled"):
         """Pump the window until done() is true."""
@@ -1222,11 +1547,10 @@ class Test(unittest.TestCase):
     def test_merge_sheet_merges_exactly_what_it_lists(self):
         other = "0123456789abcdef0123456789abcdef01234567"
         more = [{"number": 8, "labels": [{"name": "do-not-merge"}]}, {"number": 9, "headRefOid": other}]
-        pinned = lambda number, head: ("pr", "merge", str(number), "-R", REPO, "--squash", "--match-head-commit", head)
-        # Queue merges like Force here, with no --auto. Only Admin bypasses branch protection, and the sheet says which.
-        for mode, flags, says in (("", (), "Queue mode"), ("force", (), "Force mode"),
-                                  ("admin", ("--admin",), "Admin mode")):
-            fake = FakeGh(more=more)
+        # Queue merges like Force here, without auto-merge. Only Admin bypasses branch protection, and the sheet
+        # says which; to GitHub the two are the same request, which an admin's account is let past protection with.
+        for mode, says in (("", "Queue mode"), ("force", "Force mode"), ("admin", "Admin mode")):
+            fake = FakeGitHub(more=more)
 
             def check(root, tree, buttons, wait_for):
                 app = root.app
@@ -1248,10 +1572,10 @@ class Test(unittest.TestCase):
 
             with mock.patch.object(ca.MergeSheet, "ARMED", 0):  # nobody here double-clicks
                 self.window(fake, check)
-            self.assertEqual(fake.merges(), [pinned(7, HEAD) + flags, pinned(9, other) + flags], mode)
+            self.assertEqual(fake.merges(), [merged(7, HEAD), merged(9, other)], mode)
 
     def test_merge_now_stops_for_a_repo_set_inactive_since(self):
-        fake = FakeGh(reactions=THUMBS)
+        fake = FakeGitHub(reactions=THUMBS)
 
         def check(root, tree, buttons, wait_for):
             app = root.app
@@ -1269,7 +1593,7 @@ class Test(unittest.TestCase):
         self.assertEqual(fake.merges(), [])
 
     def test_merge_sheet_cancels_unless_merge_has_the_focus(self):
-        fake = FakeGh(reactions=THUMBS)
+        fake = FakeGitHub(reactions=THUMBS)
 
         def check(root, tree, buttons, wait_for):
             app = root.app
@@ -1301,10 +1625,10 @@ class Test(unittest.TestCase):
             self.settle(root, fake.merges, "never merged")
 
         self.window(fake, check)
-        self.assertEqual(fake.merges(), [("pr", "merge", "7", "-R", REPO, "--squash", "--match-head-commit", HEAD)])
+        self.assertEqual(fake.merges(), [merged()])
 
     def test_detail_panel_shows_the_selected_pr(self):
-        fake = FakeGh(reactions=THUMBS, auto={"enabledAt": AFTER}, more=[{"number": 8, "headRefName": "fix/cart"}])
+        fake = FakeGitHub(reactions=THUMBS, auto={"enabledAt": AFTER}, more=[{"number": 8, "headRefName": "fix/cart"}])
         other = f"{REPO}#8"
 
         def check(root, tree, buttons, wait_for):
@@ -1362,7 +1686,7 @@ class Test(unittest.TestCase):
         self.window(fake, check)
 
     def test_detail_panel_buttons_obey_the_verdict(self):
-        fake = StatefulGh(reactions=THUMBS, labels=["do-not-merge"])
+        fake = StatefulGitHub(reactions=THUMBS, labels=["do-not-merge"])
 
         def held(root, tree, buttons, wait_for):
             app, detail = root.app, root.app.detail
@@ -1400,7 +1724,7 @@ class Test(unittest.TestCase):
             self.assertEqual(detail.hold.cget("text"), "Don't merge")
             self.assertTrue(detail.merge.instate(["disabled"]))
 
-        self.window(FakeGh(mergeable="CONFLICTING"), conflicting)
+        self.window(FakeGitHub(mergeable="CONFLICTING"), conflicting)
 
     def test_detail_panel_can_draw_every_check_and_event(self):
         pr = {"number": 7, "headRefOid": HEAD, "baseRefName": "main", "autoMergeRequest": {"enabledAt": AFTER}}
@@ -1452,7 +1776,7 @@ class Test(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             config = f"{d}/s.json"
             pathlib.Path(config).write_text(json.dumps({"mode": "", "interval": 300}))
-            self.window(FakeGh(reactions=THUMBS), check, mode="admin", interval=7, config=config)
+            self.window(FakeGitHub(reactions=THUMBS), check, mode="admin", interval=7, config=config)
 
     def test_interval_field_survives_what_can_be_typed(self):
         def check(root, tree, buttons, wait_for):
@@ -1469,7 +1793,7 @@ class Test(unittest.TestCase):
                 app.save()
                 self.assertLessEqual(self.saved()["interval"], ca.MAX_INTERVAL)
 
-        self.window(FakeGh(reactions=THUMBS), check)
+        self.window(FakeGitHub(reactions=THUMBS), check)
 
     def test_worker_failures_are_logged(self):
         # gh gone after launch: a button's action fails in its thread, and says so rather than dying quietly.
@@ -1477,11 +1801,11 @@ class Test(unittest.TestCase):
             wait_for("Thumbs up")
             app = root.app
             tree.selection_set(ROW)
-            with mock.patch.object(ca, "gh", mock.Mock(side_effect=FileNotFoundError("no gh"))):
+            with mock.patch.object(ca, "send", mock.Mock(side_effect=FileNotFoundError("no gh"))):
                 app.ask_codex()
                 self.logged(root, "failed: FileNotFoundError('no gh')")
 
-        self.window(FakeGh(reactions=THUMBS), check)
+        self.window(FakeGitHub(reactions=THUMBS), check)
 
     def test_args(self):
         self.assertEqual(ca.parse(["--admin", "--force", "a/b"]).mode, "force")
@@ -1583,16 +1907,16 @@ class Test(unittest.TestCase):
 
     def test_kind_of(self):
         kinds = lambda log: [ca.kind_of(line) for line in log.splitlines()]
-        self.assertEqual(kinds(run(FakeGh(reactions=THUMBS))[1]), ["poll", "codex", "merge"])
-        self.assertEqual(kinds(run(FakeGh(reactions=[dict(THUMBS[0], content="eyes")]))[1]), ["poll", "review"])
-        self.assertEqual(kinds(run(FakeGh())[1]), ["poll", "poll"])
-        self.assertEqual(kinds(run(FakeGh(labels=["do-not-merge"], auto={"enabledAt": AFTER}))[1]),
+        self.assertEqual(kinds(run(FakeGitHub(reactions=THUMBS))[1]), ["poll", "codex", "merge"])
+        self.assertEqual(kinds(run(FakeGitHub(reactions=[dict(THUMBS[0], content="eyes")]))[1]), ["poll", "review"])
+        self.assertEqual(kinds(run(FakeGitHub())[1]), ["poll", "poll"])
+        self.assertEqual(kinds(run(FakeGitHub(labels=["do-not-merge"], auto={"enabledAt": AFTER}))[1]),
                          ["poll", "poll", "merge"])
-        self.assertEqual(kinds(run(FakeGh(mergeable="CONFLICTING"))[1]), ["poll", "conflict"])
-        self.assertEqual(kinds(run(FakeGh(mergeable="CONFLICTING", fail=["pr comment"]))[1]), ["poll", "error"])
-        self.assertEqual(kinds(run(FakeGh(fail=["api"]))[1]), ["poll", "error"])
-        self.assertEqual(kinds(run(FakeGh(fail=["pr list"]))[1]), ["error"])
-        self.assertEqual(kinds(run(FakeGh(reactions=THUMBS, merge=(1, "nope")))[1]), ["poll", "codex", "error"])
+        self.assertEqual(kinds(run(FakeGitHub(mergeable="CONFLICTING"))[1]), ["poll", "conflict"])
+        self.assertEqual(kinds(run(FakeGitHub(mergeable="CONFLICTING", fail=["POST .*/comments"]))[1]), ["poll", "error"])
+        self.assertEqual(kinds(run(FakeGitHub(fail=["^GET"]))[1]), ["poll", "error"])
+        self.assertEqual(kinds(run(FakeGitHub(fail=["graphql list"]))[1]), ["error"])
+        self.assertEqual(kinds(run(FakeGitHub(reactions=THUMBS, fail=["enable auto"]))[1]), ["poll", "codex", "error"])
         for msg, kind in (("asked Codex for a review", "review"), ("review request FAILED: boom", "error"),
                           ("merged now (force)", "merge"), ("not merged — enabled auto-merge", "merge"),
                           ("can't add octo/x: boom", "error"), ("poll crashed; retrying next interval", "error"),
@@ -1613,11 +1937,12 @@ class Test(unittest.TestCase):
             self.assertEqual(ca.split_log(msg), ("", msg))
 
     def test_whoami(self):
-        answer = lambda out: lambda *args, cwd=None: subprocess.CompletedProcess(args, 0, out, "")
-        with mock.patch.object(ca, "gh", answer(json.dumps(ME))):
+        with mock.patch.object(ca, "send", FakeGitHub()):
             self.assertEqual(ca.whoami(), "watcher")
-        for unusable in (answer("[]"), answer(""), answer('{"message": "Bad credentials"}'), FakeGh(fail=["api"])):
-            with mock.patch.object(ca, "gh", unusable):
+        unusable = [FakeGitHub(fail=["^GET"]), lambda *_: response(200, []), lambda *_: response(200, b""),
+                    lambda *_: response(401, {"message": "Bad credentials"}), lambda *_: response(200, b"<html>")]
+        for send in unusable:
+            with mock.patch.object(ca, "send", send), mock.patch.object(ca, "REJECTED", set()):
                 self.assertEqual(ca.whoami(), "")
 
     def test_every_look_can_be_drawn(self):
@@ -1671,7 +1996,7 @@ class Test(unittest.TestCase):
             self.assertEqual(listed(), [])
             self.assertEqual(counts()["attention"], "1")  # the counts are of the views, whatever the search
 
-        self.window(FakeGh(reactions=THUMBS, more=[conflicting]), check)
+        self.window(FakeGitHub(reactions=THUMBS, more=[conflicting]), check)
 
     def test_window_selection_bar_and_countdown(self):
         other = f"{REPO}#8"
@@ -1693,7 +2018,7 @@ class Test(unittest.TestCase):
             self.assertEqual(offered, {"Request Codex review", "Don't merge", "Update branch", "Merge now…",
                                        "Clear selection"})
 
-        self.window(FakeGh(reactions=THUMBS, more=[{"number": 8}]), check)
+        self.window(FakeGitHub(reactions=THUMBS, more=[{"number": 8}]), check)
 
     def test_notify_setting_round_trips_and_falls_back(self):
         on = dict.fromkeys(ca.NOTIFY_KINDS, True)
@@ -1707,31 +2032,35 @@ class Test(unittest.TestCase):
                 self.assertEqual((s["mode"], s["repos"]), ("admin", ["h/a/b"]), bad)  # the rest is kept
 
     def test_can_merge(self):
-        def ask(code, out):
-            fake = self.answering({"repo view": (code, out)})
-            with mock.patch.object(ca, "gh", fake):
+        def ask(answer):
+            fake = FakeGitHub()
+            if isinstance(answer, str):
+                fake.permission = answer
+            else:
+                fake.answer = lambda *_: response(200, answer)
+            with mock.patch.object(ca, "send", fake):
                 return ca.can_merge(REPO), fake.calls
 
-        answer, calls = ask(0, '{"viewerPermission": "ADMIN"}')
+        answer, calls = ask("ADMIN")
         self.assertIs(answer, True)
-        self.assertEqual(calls, [("repo", "view", REPO, "--json", "viewerPermission")])
+        self.assertEqual(calls, [("graphql can merge", {"owner": "octo", "name": "direct-repo"})])
         for permission, can in (("MAINTAIN", True), ("WRITE", True), ("TRIAGE", False), ("READ", False)):
-            self.assertIs(ask(0, json.dumps({"viewerPermission": permission}))[0], can, permission)
-        # gh failed, or said something else: unknown, not "can't".
-        for code, out in ((1, "GraphQL: Could not resolve to a Repository"), (0, "not json"), (0, "[]"), (0, "{}"),
-                          (0, '{"viewerPermission": null}'), (0, '{"viewerPermission": ""}')):
-            self.assertIsNone(ask(code, out)[0], out)
-        with mock.patch.object(ca, "gh", side_effect=FileNotFoundError("gh")):
+            self.assertIs(ask(permission)[0], can, permission)
+        # GitHub failed, or said something else: unknown, not "can't".
+        for answer in ({"errors": [{"message": "Could not resolve to a Repository"}]}, [], {}, {"data": None},
+                       {"data": {"repository": None}}, {"data": {"repository": {"viewerPermission": None}}}, ""):
+            self.assertIsNone(ask(answer)[0], answer)
+        with mock.patch.object(ca, "send", mock.Mock(side_effect=ca.GitHubError("GitHub didn't answer in 120s"))):
             self.assertIsNone(ca.can_merge(REPO))
 
-    def test_demo_gh_answers_merge_rights(self):
-        demo = str(pathlib.Path(__file__).with_name("scripts") / "demo-gh" / "gh")
-        ask = lambda *args, cwd=None: subprocess.run([ca.sys.executable, demo, *args], capture_output=True, text=True,
-                                                     env=dict(os.environ, DEMO_GH_LOG=os.devnull))
-        with mock.patch.object(ca, "gh", ask):
-            self.assertIs(ca.can_merge("github.com/octo-org/storefront"), True)
-            self.assertIs(ca.can_merge("github.com/octo-org/docs"), False)
-            self.assertEqual(ca.resolve("octo-org/docs"), "github.com/octo-org/docs")  # the plain view still answers
+    def test_gh_found_outside_path(self):  # opened from Finder, PATH lacks Homebrew
+        with mock.patch("shutil.which", return_value=None), \
+                mock.patch("os.access", side_effect=lambda p, _: p == "/usr/local/bin/gh"):
+            self.assertEqual(ca.find_gh(), "/usr/local/bin/gh")
+        with mock.patch("shutil.which", return_value=None), mock.patch("os.access", return_value=False):
+            self.assertIsNone(ca.find_gh())  # not installed: nothing to import
+        with mock.patch("shutil.which", return_value="bin/gh"):
+            self.assertEqual(ca.find_gh(), os.path.abspath("bin/gh"))  # PATH wins, made absolute
 
     def test_can_notify(self):
         with mock.patch.object(ca.sys, "platform", "darwin"), mock.patch("os.access", return_value=True) as access:
@@ -1790,8 +2119,7 @@ class Test(unittest.TestCase):
 
         def checks():
             answer.wait(10)
-            return [(True, "GitHub CLI installed", "gh 2.63.2"),
-                    (False, "Signed in", "run `gh auth login` in a terminal")]
+            return [(False, "Signed in to GitHub", "sign in below")]
 
         def check(root, tree, buttons, wait_for):
             app = root.app
@@ -1803,18 +2131,18 @@ class Test(unittest.TestCase):
             # The setup checks: asked off the Tk thread, pending until they answer.
             rows = lambda: [(row.title.cget("text"), row.found.cget("text"), row.problem.winfo_manager())
                             for row in first.checks]
-            self.assertEqual(rows(), [("GitHub CLI installed", "checking…", ""), ("Signed in", "checking…", "")])
+            self.assertEqual(rows(), [("Signed in to GitHub", "checking…", "")])
             answer.set()
             self.until(root, lambda: rows()[0][1] != "checking…", "showed the checks")
-            self.assertEqual(rows(), [("GitHub CLI installed", "gh 2.63.2", ""), ("Signed in", "", "grid")])
-            self.assertEqual(first.checks[1].problem.cget("text"), "run `gh auth login` in a terminal")
+            self.assertEqual(rows(), [("Signed in to GitHub", "", "grid")])
+            self.assertEqual(first.checks[0].problem.cget("text"), "sign in below")
             # A repo that can't be added says so here: the log, where it's also said, is put away.
             self.assertTrue(first.entry.bind("<Return>"))
             app.new_repo.set("octo/missing")
             first.add()
             self.assertEqual(first.status.cget("text"), "Adding octo/missing…")
             self.until(root, lambda: str(first.status.cget("style")) == "Problem.TLabel", "said it failed")
-            self.assertIn("Can't add octo/missing: boom", first.status.cget("text"))
+            self.assertIn("Can't add octo/missing: HTTP 422: boom", first.status.cget("text"))
             self.assertEqual(up(), (True, True, False, False, False))
             # Adding one brings the table and the rest of the window back.
             app.new_repo.set("octo/direct-repo")
@@ -1831,7 +2159,7 @@ class Test(unittest.TestCase):
             self.assertEqual(self.saved()["repos"], [])
 
         with mock.patch.object(ca, "setup_checks", checks):
-            self.bare_window(FakeGh(reactions=THUMBS, fail=["octo/missing"]), check)
+            self.bare_window(FakeGitHub(reactions=THUMBS, fail=["octo/missing"]), check)
 
     def test_first_run_stays_away_while_launch_repos_arrive(self):
         def watching(root, tree, buttons, wait_for):
@@ -1840,7 +2168,7 @@ class Test(unittest.TestCase):
             wait_for("Thumbs up")
             self.assertEqual((first.up, first.screen), (False, None))  # never built
 
-        self.window(FakeGh(reactions=THUMBS), watching)
+        self.window(FakeGitHub(reactions=THUMBS), watching)
 
         def unresolved(root, tree, buttons, wait_for):
             first = root.app.first_run
@@ -1848,7 +2176,7 @@ class Test(unittest.TestCase):
             self.assertIn("Can't add octo/direct-repo", first.status.cget("text"))
 
         with mock.patch.object(ca, "setup_checks", lambda: []):
-            self.window(FakeGh(fail=["repo view"]), unresolved)
+            self.window(FakeGitHub(fail=["GET repos/octo/direct-repo$"]), unresolved)
 
     def test_settings_window_acts_through_the_app(self):
         import tkinter as tk
@@ -1948,7 +2276,7 @@ class Test(unittest.TestCase):
         with mock.patch.object(ca, "login_item", return_value="opens at login") as login_item, \
                 mock.patch.object(ca, "login_item_enabled", return_value=False) as enabled, \
                 mock.patch.object(ca, "can_merge", return_value=True):
-            self.window(FakeGh(reactions=THUMBS), check)
+            self.window(FakeGitHub(reactions=THUMBS), check)
 
     def test_settings_window_says_when_merge_rights_are_unknown_or_missing(self):
         answers = iter([None, False])
@@ -1964,7 +2292,7 @@ class Test(unittest.TestCase):
                 app.prefs.close()
 
         with mock.patch.object(ca, "can_merge", lambda repo: next(answers)):
-            self.window(FakeGh(reactions=THUMBS), check)
+            self.window(FakeGitHub(reactions=THUMBS), check)
 
     def test_settings_panes_cover_every_mode_and_notification(self):
         self.assertEqual(set(ca.Settings.MODE_HELP), {value for _, value in ca.MODES})
@@ -1973,9 +2301,10 @@ class Test(unittest.TestCase):
         self.assertEqual({look for look, _ in ca.Settings.LOOKS}, set(ca.APPEARANCES))
         for _, _, icon in ca.Settings.PANES:
             self.assertIn(icon, ca.ICONS)
-        self.assertEqual(ca.FirstRun.CHECKS, ("GitHub CLI installed", "Signed in"))  # as setup_checks() titles them
-        with mock.patch.object(ca, "gh", self.answering({})):
-            self.assertEqual(tuple(title for _, title, _ in ca.setup_checks()), ca.FirstRun.CHECKS)
+        self.assertEqual(ca.FirstRun.CHECKS, ("Signed in to GitHub",))  # as setup_checks() titles them
+        for send in (FakeGitHub(), FakeGitHub(fail=["user"])):
+            with mock.patch.object(ca, "send", send):
+                self.assertEqual(tuple(title for _, title, _ in ca.setup_checks()), ca.FirstRun.CHECKS)
 
     def test_inactive_setting_round_trips_and_falls_back(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(ca, "CONFIG", f"{d}/s.json"):
@@ -2001,8 +2330,8 @@ class Test(unittest.TestCase):
                 for i in range(menu.index("end") + 1) if menu.type(i) == "command"}
 
     def test_window_sets_a_repo_inactive_and_active_again(self):
-        fake = FakeGh(reactions=THUMBS)
-        listings = lambda: sum(args[:2] == ("pr", "list") for args, _ in fake.calls)
+        fake = FakeGitHub(reactions=THUMBS)
+        listings = lambda: sum(what == "graphql list" for what, _ in fake.calls)
 
         def check(root, tree, buttons, wait_for):
             app = root.app
@@ -2150,7 +2479,7 @@ class Test(unittest.TestCase):
         self.window(fake, check)
 
     def test_inactive_repos_are_not_polled_from_launch(self):
-        fake = FakeGh(reactions=THUMBS)
+        fake = FakeGitHub(reactions=THUMBS)
 
         def check(root, tree, buttons, wait_for):
             app = root.app
@@ -2159,7 +2488,7 @@ class Test(unittest.TestCase):
             self.assertEqual((app.inactive, app.first_run.up, tree.exists(REPO)), ({REPO}, False, False))
             app.poll_now()
             self.until(root, app.events.empty, "drained the events")
-            self.assertEqual([args for args, _ in fake.calls if args[0] == "pr"], [])
+            self.assertEqual([what for what, _ in fake.calls if what.startswith("graphql")], [])
             # Folded away, as saved: the heading and its count, without the rows.
             self.assertEqual((app.idle_head.winfo_manager(), app.idle_list.winfo_manager(),
                               str(app.idle_count.cget("text"))), ("pack", "", "1"))
@@ -2181,7 +2510,7 @@ class Test(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             config = f"{d}/s.json"
             pathlib.Path(config).write_text(json.dumps({"repos": [REPO], "inactive": [REPO]}))
-            self.window(FakeGh(reactions=THUMBS), check, config=config)
+            self.window(FakeGitHub(reactions=THUMBS), check, config=config)
 
         def unlisted(root, tree, buttons, wait_for):  # the launch's own listing of it hasn't come: listed, then woken
             app = root.app
@@ -2191,36 +2520,40 @@ class Test(unittest.TestCase):
             wait_for("Thumbs up")
             self.assertEqual((app.repos, app.inactive), ([REPO], set()))
 
-        self.bare_window(FakeGh(reactions=THUMBS), unlisted)
+        self.bare_window(FakeGitHub(reactions=THUMBS), unlisted)
 
     def test_poll_is_cut_short_once_its_repo_is_no_longer_watched(self):
         # GUI: set inactive or removed while this poll was running. Nothing more is asked of the repo or done to it.
-        fake = FakeGh(reactions=THUMBS, mergeable="CONFLICTING", more=[{"number": 8}])
-        with mock.patch.object(ca, "gh", fake):
+        fake = FakeGitHub(reactions=THUMBS, mergeable="CONFLICTING", more=[{"number": 8}])
+        with mock.patch.object(ca, "send", fake):
             self.assertIsNone(ca.poll(REPO, lambda _: None, lambda: "", live=lambda: False))
-        self.assertEqual([args[:2] for args, _ in fake.calls], [("pr", "list")])
-        fake, answers, logs = FakeGh(reactions=THUMBS, more=[{"number": 8}]), iter([True, True, True, False]), []
-        with mock.patch.object(ca, "gh", fake):  # listed, #7, #7's merge, then not #8
+        self.assertEqual([what for what, _ in fake.calls], ["graphql list"])
+        fake, answers, logs = FakeGitHub(reactions=THUMBS, more=[{"number": 8}]), iter([True, True, True, False]), []
+        with mock.patch.object(ca, "send", fake):  # listed, #7, #7's merge, then not #8
             self.assertIsNone(ca.poll(REPO, logs.append, lambda: "", live=lambda: next(answers)))
-        self.assertEqual([args[2] for args in fake.merges()], ["7"])
+        self.assertEqual(fake.merges(), [queued(7)])
         self.assertEqual(logs[-1], f"{REPO}: no longer watched; skipping the rest of this poll")
         self.assertEqual(ca.kind_of(logs[-1]), "poll")
-        fake, answers, logs = FakeGh(mergeable="CONFLICTING"), iter([True, True, False]), []
-        with mock.patch.object(ca, "gh", fake):  # listed, #7, then not its conflict comment: the lookups took a while
+        fake, answers, logs = FakeGitHub(mergeable="CONFLICTING"), iter([True, True, False]), []
+        with mock.patch.object(ca, "send", fake):  # listed, #7, then not its conflict comment: the lookups took a while
             ca.poll(REPO, logs.append, lambda: "", live=lambda: next(answers, False))
         self.assertEqual((fake.comments_posted(), logs[-1]),
                          ([], f"  {REPO}#7: merge conflict; no longer watched, not commenting"))
 
     def test_merge_is_not_started_once_its_repo_is_no_longer_watched(self):
         pr = {"number": 7, "headRefOid": HEAD}
-        fake = FakeGh()  # while the labels were re-checked
-        with mock.patch.object(ca, "gh", fake):
+        fake = FakeGitHub()  # while the labels were re-checked
+        with mock.patch.object(ca, "send", fake):
             self.assertEqual(ca.merge(REPO, pr, "", live=lambda: False), "no longer watched; not merging")
         self.assertEqual(fake.merges(), [])
-        fake, answers = FakeGh(merge=(1, "auto-merge is not allowed for this repository")), iter([True, False])
-        with mock.patch.object(ca, "gh", fake):  # or while --auto was refused: no falling back to merging now
+        fake, answers = FakeGitHub(auto_error="Auto merge is not allowed for this repository"), iter([True, False])
+        with mock.patch.object(ca, "send", fake):  # or while auto-merge was refused: no falling back to merging now
             self.assertEqual(ca.merge(REPO, pr, "", live=lambda: next(answers)), "no longer watched; not merging")
-        self.assertEqual([args[-1] for args in fake.merges()], ["--auto"])
+        self.assertEqual(fake.merges(), [queued()])
+        fake, answers = FakeGitHub(), iter([True, False])
+        with mock.patch.object(ca, "send", fake):  # or while GitHub was asked whether it can merge
+            self.assertEqual(ca.merge(REPO, pr, "force", live=lambda: next(answers)), "no longer watched; not merging")
+        self.assertEqual(fake.merges(), [])
 
     def test_settings_window_switches_a_repo_inactive_and_back(self):
         asked = mock.Mock(return_value=True)
@@ -2255,7 +2588,7 @@ class Test(unittest.TestCase):
             self.assertEqual((app.inactive, self.saved()["inactive"]), ({REPO}, [REPO]))
 
         with mock.patch.object(ca, "can_merge", asked):
-            self.window(FakeGh(reactions=THUMBS), check)
+            self.window(FakeGitHub(reactions=THUMBS), check)
 
     def test_reorder_moves_within_a_group(self):
         a, b, c, d, x = "h/o/a", "h/o/b", "h/o/c", "h/o/d", "h/o/x"
@@ -2289,7 +2622,7 @@ class Test(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             config = f"{d}/s.json"
             pathlib.Path(config).write_text(json.dumps({"repos": [A, B]}))
-            self.window(FakeGh(reactions=THUMBS), ready, config=config)
+            self.window(FakeGitHub(reactions=THUMBS), ready, config=config)
 
     def order(self, app, tree):
         """The repos' order as saved, and as the sidebar and the table show it. All three are always the same."""
