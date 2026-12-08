@@ -597,21 +597,24 @@ def keychain(action, host, secret=None):
         find, gone, delete = ["lookup", *where], 1, ["clear", *where]
         store = ["store", f"--label=prherd: {host}", *where], secret  # secret-tool reads it from stdin
 
+    def missing(r):
+        # Not there: security says so with 44; secret-tool exits 1 and says nothing, where a locked or missing
+        # keyring says why.
+        return r.returncode == gone and (sys.platform == "darwin" or not r.stderr.strip())
+
     def read():
         r = run_quiet([tool, *find])
         if r is None:
             return None
         if not r.returncode:
             return r.stdout.strip()
-        # Not found: security says so with 44; secret-tool exits 1 and says nothing, where a locked or missing
-        # keyring says why.
-        return "" if r.returncode == gone and (sys.platform == "darwin" or not r.stderr.strip()) else None
+        return "" if missing(r) else None
 
     if action == "read":
         return read()
     if action == "delete":
         r = run_quiet([tool, *delete])
-        return True if r is not None and r.returncode in (0, gone) else None
+        return True if r is not None and (not r.returncode or missing(r)) else None
     r = run_quiet([tool, *store[0]], store[1])
     return True if r is not None and not r.returncode and read() == secret else None
 
@@ -710,7 +713,9 @@ def delete_signin(host):
     """Forget host's saved sign-in. Returns where it couldn't be removed from, or "" once it's gone: until then it
     stays signed in here, since it would come back at the next start."""
     with SIGNIN_LOCK:
-        stuck = [] if keychain("delete", host) else [WHERE]
+        # One kept in the file was never in the keychain: a broken keyring doesn't hold that sign-out up.
+        filed = (SIGNINS.get(host) or {}).get("where") == TOKENS
+        stuck = [] if keychain("delete", host) or filed else [WHERE]
         saved = token_file()
         if host in saved:
             del saved[host]

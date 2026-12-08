@@ -1548,6 +1548,22 @@ class Test(unittest.TestCase):
             self.assertEqual(ca.rest("two.example", "GET", "user"), ME)
             self.assertIsNone(ca.credentials("one.example"))
 
+    def test_sign_out_fails_closed_on_a_locked_keyring(self):
+        # secret-tool clear exits 1 both for "nothing there" and for a locked keyring or no D-Bus session; only an
+        # empty stderr means gone. A sign-in that may be in the keychain then stays; one kept in the file doesn't.
+        locked = subprocess.CompletedProcess([], 1, "", "Cannot get secret of a locked object")
+        with mock.patch.object(ca, "keychain", KEYCHAIN), mock.patch.object(ca.sys, "platform", "linux"), \
+                mock.patch("shutil.which", return_value="/usr/bin/secret-tool"), \
+                mock.patch.object(ca, "run_quiet", return_value=locked):
+            ca.SIGNINS["github.com"] = {"token": "kept", "via": "browser", "where": ca.WHERE}
+            with self.assertRaisesRegex(ca.SignInFailed, "^Couldn't remove the saved sign-in from your keyring"):
+                ca.sign_out("github.com")
+            self.assertEqual(ca.SIGNINS["github.com"]["token"], "kept")
+            ca.write_token_file({"ghe.example": "secret"})
+            ca.SIGNINS["ghe.example"] = {"token": "filed", "via": "pasted", "where": ca.TOKENS}
+            ca.sign_out("ghe.example")  # never in the keychain: removing it from the file is enough
+            self.assertEqual((ca.token_file(), ca.SIGNINS["ghe.example"]), ({}, None))
+
     def test_sign_out_keeps_a_sign_in_it_cant_remove(self):
         os.environ["GH_TOKEN"] = ""
         ca.save_signin("github.com", {"token": "kept", "via": "browser"})
