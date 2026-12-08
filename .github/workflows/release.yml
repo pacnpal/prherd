@@ -303,8 +303,8 @@ jobs:
           Windows 10. On Linux, \`uname -m\` prints \`x86_64\` for the x64 builds (Intel and AMD) or
           \`aarch64\` for the ARM ones, such as a Raspberry Pi 3, 4 or 5 running a 64-bit OS.
 
-          prherd runs the [GitHub CLI](https://cli.github.com) (\`gh\` 2.48 or newer), signed in with merge
-          rights on the repos you watch. Checksums are in [SHA256SUMS.txt]($url/SHA256SUMS.txt). The
+          Sign in with GitHub from the window the first time it opens, with an account that has merge
+          rights on the repos you watch. The GitHub CLI isn't needed. Checksums are in [SHA256SUMS.txt]($url/SHA256SUMS.txt). The
           Windows builds aren't code-signed, so SmartScreen asks first: choose **More info**, then **Run
           anyway**. The Linux builds need glibc 2.31 or newer (Debian 11, Ubuntu 20.04, RHEL 9 and later).
           EOF

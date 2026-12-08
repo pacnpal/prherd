@@ -27,8 +27,9 @@ A PR labeled `do-not-merge` is left alone (see [Don't merge](#dont-merge)).
 
 ## Install
 
-Every way of running prherd needs `gh` ([GitHub CLI](https://cli.github.com)) 2.48 or
-newer, authenticated with merge rights on the repos.
+prherd talks to GitHub's API itself, so it doesn't need the GitHub CLI. It needs a GitHub
+account with merge rights on the repos, and you sign in once from the window (see
+[Signing in](#signing-in)).
 
 - **Download an app** from [Releases](https://github.com/pacnpal/prherd/releases/latest):
   - **macOS:** a `.dmg` for Apple silicon (`arm64`) or Intel (`x64`).
@@ -37,8 +38,7 @@ newer, authenticated with merge rights on the repos.
     (Arch), or an `.AppImage` or `.tar.gz` for anything else. They need glibc 2.31 or newer (Debian 11,
     Ubuntu 20.04, RHEL 9 and later).
 
-  Each is self-contained, so it needs no Python. The macOS app finds a `gh`
-  installed with Homebrew even when opened from Finder. The Windows app isn't code-signed, so
+  Each is self-contained, so it needs no Python. The Windows app isn't code-signed, so
   the first time it runs, choose **More info**, then **Run anyway**.
 - **Run from source:** Python 3 with tkinter (the python.org macOS installer includes
   it), then `./prherd.py`.
@@ -96,7 +96,9 @@ work too).
   the group's heading to fold it away to that one line, and again to list them. To watch one again, right-click it
   and choose Set active, or click it and press **Set active**. It's polled right away. Adding an inactive repo by
   name does the same.
-- At the bottom: the account `gh` is signed in as, and the button that opens [Settings](#settings).
+- At the bottom: the account you're signed in as, and the button that opens [Settings](#settings). If GitHub
+  stops accepting the sign-in, a banner over the list says so with a **Sign in…** button, and that host's repos
+  wait without polling until you sign in again.
 - From the keyboard: Tab reaches the views and repos, Up and Down move between them, and Return or Space picks
   one. Shift+F10 or the Menu key opens a repo's menu.
 
@@ -203,8 +205,11 @@ the toolbar's own controls: change either and the other follows.
   login (a LaunchAgent on macOS, an autostart entry on Linux, a Run key on Windows). **Show in menu bar** (macOS).
   And where the settings file
   is, with a button that shows it in Finder (in Explorer on Windows; on Linux it opens the folder).
-- **Repositories**: the watched repos, with add and remove. Each has a badge for whether the account `gh` is
-  signed in as can merge there (admin, maintain or write permission): Can merge, Can't merge, or Unknown if `gh`
+- **Account**: one card per GitHub host you watch repos on, with who you're signed in as, where the sign-in
+  came from and is kept, and the scopes prherd asks for and what each is for. **Sign in…**, **Paste a token…**,
+  **Use gh's sign-in** (when `gh` is installed and signed in) and **Sign out**, which deletes the saved sign-in.
+- **Repositories**: the watched repos, with add and remove. Each has a badge for whether the account you're
+  signed in as can merge there (admin, maintain or write permission): Can merge, Can't merge, or Unknown if GitHub
   couldn't say. Each also has a switch: off sets the repo inactive and moves it to the Inactive card below, and on
   brings it back. Drag a repo by the handle on its left to reorder, or use Alt+Up and Alt+Down (Option on macOS)
   on the focused row. It's the same order as the sidebar's.
@@ -223,11 +228,30 @@ come back as soon as a repo is added, and removing the last repo brings the scre
 
 - **Repository**: type `owner/repo` or a path and press Return. If it can't be added, the reason is shown under
   the field.
-- **Setup**: whether `gh` is installed and new enough, and whether it's signed in, with what to do if not.
-  **Re-check** asks again.
+- **Setup**: whether you're signed in to GitHub. If not, **Sign in with GitHub**, plus **Use gh's sign-in** when
+  `gh` is installed and signed in. **Re-check** asks again.
 - **What counts as a go-ahead**, in three points.
 
 While it's up, the window can't be made too short to show all of it.
+
+### Signing in
+
+**Sign in with GitHub** shows a short code and opens github.com/login/device in your browser. Paste the code
+there and approve prherd. The window shows a progress bar while it waits, with **Cancel**, and says in plain words
+why it failed if it does, like the code expiring or the sign-in being declined. prherd asks for the `repo`
+scope, to read, comment on, label and merge pull requests, and `workflow`, which GitHub requires before it lets
+**Update branch** bring a workflow file change from the base into a branch.
+
+A GitHub Enterprise Server or GHE.com host has no prherd app to approve, so it asks for a token instead, with a
+link to create one on that host with the right scopes. You can paste a token for github.com too, from Settings.
+
+The sign-in is kept in the macOS Keychain, Windows Credential Manager, or on Linux the keyring through
+`secret-tool`. Where none of those work, it goes in `prherd-signin.json` next to the settings file, readable only
+by you. It's never written to the settings file or the log.
+
+`GH_TOKEN` or `GITHUB_TOKEN` wins over a saved sign-in for github.com and GHE.com, and `GH_ENTERPRISE_TOKEN` or
+`GITHUB_ENTERPRISE_TOKEN` for an Enterprise server, the same variables `gh` reads. That's how `--headless` signs
+in on a machine with no window. Headless also uses a sign-in saved from the window.
 
 ## Options
 
@@ -246,6 +270,8 @@ While it's up, the window can't be made too short to show all of it.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `REPO` | Current directory's repository | Repo for `--headless` when no `repo` is given. |
+| `GH_TOKEN`, `GITHUB_TOKEN` | | Token for github.com and GHE.com. Wins over a saved sign-in. |
+| `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` | | Token for a GitHub Enterprise Server. Wins over a saved sign-in. |
 | `XDG_CONFIG_HOME` | `~/.config` | Directory holding the window's saved settings. |
 | `BOT_ID` | `199175422` | GitHub user id whose 👍 or clean comment authorizes a merge. |
 
@@ -262,37 +288,39 @@ hivemind
 
 ## Behavior
 
-Every interval it lists each repo's open PRs, checks each one for Codex's
-go-ahead, and runs `gh pr merge --squash --auto --match-head-commit <head>`,
-which queues the merge behind the repo's required checks. `--match-head-commit`
-makes GitHub refuse the merge if someone pushed after the poll.
+Every interval it lists each repo's open PRs and checks each one for Codex's
+go-ahead. For one that has it, prherd asks GitHub for the PR's merge state. If
+nothing is pending, it squash merges right away and logs `merged now (checks
+already passed)`. Otherwise it turns on auto-merge (squash), which queues the
+merge behind the repo's required checks. Either way the merge is pinned to the
+head commit the poll saw, so GitHub refuses it if someone pushed after the poll.
 
 A PR GitHub reports as conflicting with its base isn't checked or merged.
 Instead the tool comments on it once per head commit, even with merging off, saying it has merge
 conflicts with the base branch. A hidden marker in that comment keeps it from
 commenting again, including after a restart. Only the marker in a comment
-from the account `gh` is logged in as counts. GitHub works out whether a PR
+from the account prherd is signed in as counts. GitHub works out whether a PR
 conflicts in the background, so a fresh push can take one more poll to be
 flagged.
 
-Where auto-merge isn't allowed on the repo, `gh` rejects that, and it
-retries the merge without `--auto`. The fallback is gated on that specific
+Where auto-merge isn't allowed on the repo, GitHub refuses to turn it on, and
+prherd merges right away instead. The fallback is gated on GitHub's auto-merge
 error, so a conflict or a failing required check still logs `MERGE FAILED`
 rather than merging.
 
-`--force` skips `--auto` and merges immediately. It does **not** bypass branch
+`--force` skips auto-merge and merges immediately. It does **not** bypass branch
 protection: on a repo with required checks, GitHub rejects the merge until they
 are green, so a 👍'd PR logs `MERGE FAILED` each poll and merges once it is
 mergeable.
 
-On a branch with a **merge queue**, `--force` cannot merge now at all: with
-required checks pending, `gh pr merge` enables auto-merge even without `--auto`.
-The tool does not claim otherwise — it only logs `merged now` when `gh` says
-`Merged pull request`, and logs `not merged` plus `gh`'s own message otherwise.
+On a branch with a **merge queue**, `--force` can't merge now at all. prherd
+asks GitHub to add the PR to the queue once it's ready and logs `not merged`
+with that. It only logs `merged now` when GitHub's answer says the PR merged.
 Only `--admin` bypasses a merge queue.
 
-`--admin` is `--force` plus `gh pr merge --admin`, which bypasses branch
-protection outright — required checks, required reviews, merge queue, and all.
+`--admin` is `--force` without the merge queue or prherd's own check of whether
+GitHub would block the merge. GitHub then lets an admin bypass branch
+protection outright: required checks, required reviews, the merge queue and all.
 It needs admin rights on the repo.
 
 The two are mutually exclusive; the last one wins (`--admin --force` runs as

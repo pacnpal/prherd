@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Developer tool (macOS): screenshot the real prherd window, fed demo data by scripts/demo-gh.
+"""Developer tool (macOS): screenshot the real prherd window, fed demo data by scripts/demo-api.
 
   scripts/shot.py out.png [--appearance light|dark] [--size 1180x720] [--wait 5]
                           [--repos demo|none] [--top] [--do 'python'] ...
 
-Runs prherd in this process with a throwaway settings file and the stand-in gh first on
-PATH, so it never touches your settings or GitHub. After --wait seconds it runs each
+Runs prherd in this process with a throwaway settings file, pointed at the stand-in API
+(scripts/demo-api/server.py) on this machine, so it never touches your settings or GitHub. After --wait seconds it runs each
 --do snippet, then captures the window with `screencapture` and exits.
 
 The capture is of the window itself, so it doesn't matter what else is on screen.
@@ -74,8 +74,11 @@ def main():
 
     work = tempfile.mkdtemp(prefix="prherd-shot-")
     os.environ["XDG_CONFIG_HOME"] = work
-    os.environ["DEMO_GH_LOG"] = os.path.join(work, "gh.log")
-    os.environ["PATH"] = os.path.join(HERE, "demo-gh") + os.pathsep + os.environ["PATH"]
+    os.environ["DEMO_API_LOG"] = os.path.join(work, "api.log")
+    sys.path.insert(0, os.path.join(HERE, "demo-api"))
+    import server  # the stand-in for GitHub's API, in a thread of this process
+    os.environ["PRHERD_API_URL"] = server.serve().url
+    os.environ["GH_TOKEN"] = "demo"  # it takes any token; this one never leaves the machine
     settings = {"repos": DEMO_REPOS if a.repos == "demo" else [], "mode": "", "interval": 3600, "merging": False,
                 "geometry": f"{a.size}+60+60", "appearance": a.appearance}
     settings.update(json.loads(a.settings))
@@ -85,7 +88,7 @@ def main():
     sys.path.insert(0, os.path.dirname(HERE))
     import tkinter as tk
     from tkinter import ttk
-    import prherd  # after the environment: it reads PATH and XDG_CONFIG_HOME at import
+    import prherd  # after the environment: it reads XDG_CONFIG_HOME at import
 
     def capture(root):
         def widgets(parent=root):

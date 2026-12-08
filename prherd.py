@@ -24,6 +24,7 @@ import queue
 import re
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -112,7 +113,23 @@ class SameHostRedirects(urllib.request.HTTPRedirectHandler):
         return new
 
 
-OPENER = urllib.request.build_opener(SameHostRedirects)
+# Where Linux distributions and macOS keep their CA roots, as Go (and so gh) looks for them.
+CA_FILES = ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
+            "/etc/pki/tls/cacert.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem")
+
+
+def tls():
+    """The usual TLS checks, plus this system's CA roots when the bundled OpenSSL can't find any: a packaged app's
+    looks where its build machine kept them (nowhere, on macOS), and without roots no HTTPS request gets through.
+    Windows needs nothing: Python reads the system store there."""
+    context = ssl.create_default_context()
+    if not ssl.get_default_verify_paths().cafile:
+        if found := next((f for f in CA_FILES if os.path.isfile(f)), None):
+            context.load_verify_locations(found)
+    return context
+
+
+OPENER = urllib.request.build_opener(SameHostRedirects, urllib.request.HTTPSHandler(context=tls()))
 
 
 def send(method, url, body=None, headers=None):

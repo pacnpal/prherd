@@ -1505,6 +1505,17 @@ class Test(unittest.TestCase):
         other = handler.redirect_request(req, None, 302, "Found", {}, "https://objects.example/b")
         self.assertEqual((same.get_header("Authorization"), other.get_header("Authorization")), ("Bearer t", None))
 
+    def test_packaged_app_finds_the_systems_ca_roots(self):
+        missing = ca.ssl.DefaultVerifyPaths(None, None, "SSL_CERT_FILE", "/nowhere/cert.pem", "SSL_CERT_DIR", "/nowhere")
+        with tempfile.NamedTemporaryFile() as roots, mock.patch.object(ca, "CA_FILES", ("/nowhere/a.crt", roots.name)), \
+                mock.patch.object(ca.ssl, "create_default_context") as context:
+            with mock.patch.object(ca.ssl, "get_default_verify_paths", return_value=missing):
+                ca.tls()
+            context.return_value.load_verify_locations.assert_called_once_with(roots.name)
+            context.reset_mock()
+            ca.tls()  # OpenSSL found its own: left as it is
+            context.return_value.load_verify_locations.assert_not_called()
+
     def test_errors_read_as_gh_worded_them(self):
         url = "https://api.github.com/repos/o/r"
         self.assertEqual(ca.error_text(404, url, b'{"message": "Not Found"}'), f"HTTP 404: Not Found ({url})")
@@ -2221,6 +2232,26 @@ class Test(unittest.TestCase):
             self.assertIsNone(ca.find_gh())  # not installed: nothing to import
         with mock.patch("shutil.which", return_value="bin/gh"):
             self.assertEqual(ca.find_gh(), os.path.abspath("bin/gh"))  # PATH wins, made absolute
+
+    def test_demo_api_answers_what_prherd_asks(self):  # the stand-in the README screenshot is taken against
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("demo_api", pathlib.Path(__file__).parent / "scripts/demo-api/server.py")
+        demo = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(demo)
+        server = demo.serve()
+        self.addCleanup(server.shutdown)
+        with mock.patch.dict(os.environ, {"PRHERD_API_URL": server.url}), mock.patch.object(ca, "send", SEND), \
+                mock.patch.object(demo, "GONE", {211}):
+            logs = []
+            rows = ca.poll("github.com/octo-org/storefront", logs.append, lambda: None)
+            self.assertEqual({pr["number"]: v for pr, v in rows},
+                             {214: "👍", 213: "👀", 208: "merge conflict"}, logs)
+            self.assertFalse(ca.can_merge("github.com/octo-org/docs"))
+            self.assertTrue(ca.can_merge("github.com/octo-org/api"))
+            self.assertEqual(ca.pr_state("github.com/octo-org/storefront", 211)["state"], "MERGED")
+            self.assertEqual({pr["number"]: pr["author"]["login"] for pr in ca.open_prs("github.com/octo-org/docs")},
+                             {41: "mira-k", 39: "app/dependabot"})
+            self.assertEqual(ca.whoami("github.com"), "demo")
 
     def test_can_notify(self):
         with mock.patch.object(ca.sys, "platform", "darwin"), mock.patch("os.access", return_value=True) as access:
