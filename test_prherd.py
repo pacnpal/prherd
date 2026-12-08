@@ -218,6 +218,8 @@ class Test(unittest.TestCase):
         if action == "read":
             return self.keychain.get(host, "")
         if action == "delete":
+            if getattr(self, "keychain_stuck", False):  # a keychain that won't let go: locked, or denied
+                return None
             self.keychain.pop(host, None)
         else:
             self.keychain[host] = secret
@@ -1516,6 +1518,63 @@ class Test(unittest.TestCase):
             ca.tls()  # OpenSSL found its own: left as it is
             context.return_value.load_verify_locations.assert_not_called()
 
+    def test_ssh_over_the_https_port_is_github_com(self):
+        # GitHub's SSH-over-443 setup: Host github.com, Hostname ssh.github.com. Its API is still github.com's.
+        fake = FakeGitHub()
+        with mock.patch.object(ca, "send", fake), mock.patch.object(ca, "ssh_hostname", lambda alias: "ssh.github.com"):
+            self.assertEqual(ca.resolve("git@github.com:acme/repo.git"), "github.com/acme/repo")
+            self.assertEqual(ca.resolve("ssh://git@ssh.github.com:443/acme/repo.git"), "github.com/acme/repo")
+            with tempfile.TemporaryDirectory() as d:
+                subprocess.run(["git", "-C", d, "init", "-q"], check=True)
+                subprocess.run(["git", "-C", d, "remote", "add", "origin", "git@github.com:acme/local.git"], check=True)
+                self.assertEqual(ca.resolve(d), "github.com/acme/local")
+
+    def test_no_auto_merge_once_the_repo_stops_being_watched(self):
+        # Removed or set inactive while GitHub was asked for the merge state: nothing that merges is sent after.
+        for mode, kw in (("", {}), ("", {"queue": True}), ("force", {"queue": True}),
+                         ("", {"auto_error": "Pull request Auto merge is not allowed for this repository"})):
+            fake = FakeGitHub(reactions=THUMBS, **kw)
+            live = lambda: not any(what == "graphql merge state" for what, _ in fake.calls)
+            with mock.patch.object(ca, "send", fake):
+                said = ca.merge(REPO, fake.pr(7), mode, live)
+            self.assertEqual((said, fake.merges()), ("no longer watched; not merging", []), (mode, kw))
+
+    def test_a_token_one_host_refuses_still_works_on_another(self):
+        os.environ["GH_ENTERPRISE_TOKEN"] = "shared"
+        send = lambda method, url, body=None, headers=None: response(401 if "one.example" in url else 200, ME)
+        with mock.patch.object(ca, "send", send):
+            with self.assertRaises(ca.Unauthorized):
+                ca.rest("one.example", "GET", "user")
+            self.assertEqual(ca.rest("two.example", "GET", "user"), ME)
+            self.assertIsNone(ca.credentials("one.example"))
+
+    def test_sign_out_keeps_a_sign_in_it_cant_remove(self):
+        os.environ["GH_TOKEN"] = ""
+        ca.save_signin("github.com", {"token": "kept", "via": "browser"})
+        self.keychain_stuck = True
+        with self.assertRaisesRegex(ca.SignInFailed, f"^Couldn't remove the saved sign-in from {ca.WHERE}, so it's"
+                                                     " still signed in.$"):
+            ca.sign_out("github.com")
+        self.assertEqual(ca.credentials("github.com"), "kept")
+        # A 401 for it: refused for the rest of this run, and the log says it's still saved, without the token.
+        revoked = lambda method, url, body=None, headers=None: response(401, {"message": "Bad credentials"})
+        with mock.patch.object(ca, "send", revoked), self.assertRaises(ca.Unauthorized) as e:
+            ca.rest("github.com", "GET", "user")
+        self.assertIn(f"couldn't remove the saved sign-in from {ca.WHERE}", str(e.exception))
+        self.assertNotIn("kept", str(e.exception))
+        self.assertIsNone(ca.credentials("github.com"))
+        self.keychain_stuck = False
+        # Kept in the file, which can't be rewritten: the same.
+        with mock.patch.object(ca, "keychain", side_effect=lambda action, *_: True if action == "delete" else None):
+            ca.save_signin("ghe.example", {"token": "filed", "via": "pasted"})
+            with mock.patch.object(ca, "write_token_file", side_effect=OSError("read-only")), \
+                    self.assertRaisesRegex(ca.SignInFailed, f"^Couldn't remove the saved sign-in from {re.escape(ca.TOKENS)},"):
+                ca.sign_out("ghe.example")
+            self.assertEqual(ca.credentials("ghe.example"), "filed")
+        # No keychain on this machine at all: nothing was kept there, so there's nothing to remove.
+        with mock.patch.object(ca.sys, "platform", "linux"), mock.patch("shutil.which", return_value=None):
+            self.assertTrue(KEYCHAIN("delete", "github.com"))
+
     def test_errors_read_as_gh_worded_them(self):
         url = "https://api.github.com/repos/o/r"
         self.assertEqual(ca.error_text(404, url, b'{"message": "Not Found"}'), f"HTTP 404: Not Found ({url})")
@@ -1626,7 +1685,7 @@ class Test(unittest.TestCase):
         self.assertFalse(os.path.exists(ca.TOKENS))
         self.assertEqual(ca.load_signin("github.com")["where"], ca.WHERE)
         # No keychain to use: a file only this user can read, written that way from the start.
-        with mock.patch.object(ca, "keychain", return_value=None):
+        with mock.patch.object(ca, "keychain", side_effect=lambda action, *_: True if action == "delete" else None):
             ca.save_signin("ghe.example", {"token": "file", "via": "pasted"})
             self.assertEqual(os.stat(ca.TOKENS).st_mode & 0o777, 0o600)
             ca.SIGNINS.clear()
@@ -2390,6 +2449,12 @@ class Test(unittest.TestCase):
             self.until(root, lambda: "Signed in as watcher" in said(), "said who's signed in")
             self.assertIn("Signed in as watcher with your browser · kept in your keyring\nPermissions: repo, workflow", said())
             self.assertIn("repo", self.texts(prefs.panes["account"]))
+            self.keychain_stuck = True  # it can't be removed: still signed in, and the pane says why
+            next(b for b in self.kin(prefs.account_cards, ttk.Button) if b.cget("text") == "Sign out").invoke()
+            self.until(root, lambda: "Couldn't remove the saved sign-in" in said(), "said why it's still signed in")
+            self.assertIn("Signed in as watcher", said())
+            self.assertEqual(self.keychain and ca.load_signin("github.com")["token"], "gho_signed_in")
+            self.keychain_stuck = False
             sign_out = next(b for b in self.kin(prefs.account_cards, ttk.Button) if b.cget("text") == "Sign out")
             sign_out.invoke()
             self.until(root, lambda: app.signin_banner.winfo_manager(), "asked for a sign-in again")
@@ -2417,6 +2482,9 @@ class Test(unittest.TestCase):
             app.sign_in("ghe.example")  # an Enterprise server: there's no browser sign-in to offer there
             window = app.signing
             self.assertFalse(window.browser)
+            said = " ".join(self.texts(window.top))
+            self.assertIn("classic token with the repo and workflow scopes", said)
+            self.assertIn("Fine-grained tokens can't read check suites", said)
             window.token.set("ghp_bad")
             fake.answer = lambda *_: response(401, {"message": "Bad credentials"})
             window.go_button.invoke()
@@ -2435,6 +2503,14 @@ class Test(unittest.TestCase):
             window.cancel_button.invoke()
             self.assertTrue(window.stop.is_set())
             self.assertIsNone(app.signing)
+            # A repo on a host there's no sign-in for yet: adding it asks to sign in there, then adds it.
+            app.new_repo.set("new.example/acme/tools")
+            app.add()
+            self.until(root, lambda: app.signing and app.signing.host == "new.example", "asked to sign in to the new host")
+            self.logged(root, "can't add new.example/acme/tools: not signed in to new.example")
+            app.signing.token.set("ghp_new")
+            app.signing.go_button.invoke()
+            self.until(root, lambda: "new.example/acme/tools" in app.repos, "added it once signed in")
 
         self.window(fake, check)
 
@@ -2805,8 +2881,8 @@ class Test(unittest.TestCase):
         with mock.patch.object(ca, "send", fake):
             self.assertIsNone(ca.poll(REPO, lambda _: None, lambda: "", live=lambda: False))
         self.assertEqual([what for what, _ in fake.calls], ["graphql list"])
-        fake, answers, logs = FakeGitHub(reactions=THUMBS, more=[{"number": 8}]), iter([True, True, True, False]), []
-        with mock.patch.object(ca, "send", fake):  # listed, #7, #7's merge, then not #8
+        fake, answers, logs = FakeGitHub(reactions=THUMBS, more=[{"number": 8}]), iter([True, True, True, True, False]), []
+        with mock.patch.object(ca, "send", fake):  # listed, #7, #7's merge (before and after its merge state), not #8
             self.assertIsNone(ca.poll(REPO, logs.append, lambda: "", live=lambda: next(answers)))
         self.assertEqual(fake.merges(), [queued(7)])
         self.assertEqual(logs[-1], f"{REPO}: no longer watched; skipping the rest of this poll")
@@ -2823,7 +2899,7 @@ class Test(unittest.TestCase):
         with mock.patch.object(ca, "send", fake):
             self.assertEqual(ca.merge(REPO, pr, "", live=lambda: False), "no longer watched; not merging")
         self.assertEqual(fake.merges(), [])
-        fake, answers = FakeGitHub(auto_error="Auto merge is not allowed for this repository"), iter([True, False])
+        fake, answers = FakeGitHub(auto_error="Auto merge is not allowed for this repository"), iter([True, True, False])
         with mock.patch.object(ca, "send", fake):  # or while auto-merge was refused: no falling back to merging now
             self.assertEqual(ca.merge(REPO, pr, "", live=lambda: next(answers)), "no longer watched; not merging")
         self.assertEqual(fake.merges(), [queued()])

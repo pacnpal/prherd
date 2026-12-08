@@ -243,7 +243,9 @@ scope, to read, comment on, label and merge pull requests, and `workflow`, which
 **Update branch** bring a workflow file change from the base into a branch.
 
 A GitHub Enterprise Server or GHE.com host has no prherd app to approve, so it asks for a token instead, with a
-link to create one on that host with the right scopes. You can paste a token for github.com too, from Settings.
+link to create a classic token on that host with the right scopes. Fine-grained tokens won't work: GitHub doesn't
+let them read check suites, which prherd needs to tell when a PR was pushed. You can paste a token for github.com
+too, from Settings.
 
 The sign-in is kept in the macOS Keychain, Windows Credential Manager, or on Linux the keyring through
 `secret-tool`. Where none of those work, it goes in `prherd-signin.json` next to the settings file, readable only

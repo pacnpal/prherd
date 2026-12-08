@@ -208,8 +208,9 @@ def call(host, method, url, body=None):
         if status == 401:
             if refresh(host, token):
                 continue  # an expiring token, renewed
-            rejected(host, token)
-            raise Unauthorized(f"GitHub rejected the sign-in for {host}; sign in again", host)
+            stuck = rejected(host, token)
+            raise Unauthorized(f"GitHub rejected the sign-in for {host}; sign in again"
+                               + (f" (and couldn't remove the saved sign-in from {stuck})" if stuck else ""), host)
         wait = rate_limited(status, head, raw)
         if wait is not None:
             if wait > RATE_WAIT or attempt == 2:
@@ -301,6 +302,13 @@ def ssh_hostname(alias):
     return m[1].lower() if m and not r.returncode else alias
 
 
+def remote_host(host, ssh):
+    """The GitHub host a remote's host stands for: an SSH alias's real name, and github.com for its other names,
+    such as ssh.github.com from GitHub's SSH-over-443 setup, as gh normalized them."""
+    host = ssh_hostname(host) if ssh else host
+    return "github.com" if host.endswith(".github.com") else host
+
+
 def checkout_remote(path):
     """The GitHub repo a local checkout belongs to: the remote gh's `repo set-default` chose, else upstream,
     github or origin, else the first. (host, owner/name)."""
@@ -323,7 +331,7 @@ def checkout_remote(path):
     for name in sorted(urls, key=rank):
         if parsed := parse_target(urls[name]):
             host, nwo, ssh = parsed
-            return (ssh_hostname(host) if ssh else host), nwo
+            return remote_host(host, ssh), nwo
     raise GitHubError(f"none of {path}'s git remotes is a GitHub repo")
 
 
@@ -335,7 +343,7 @@ def resolve(target):
         host, nwo = checkout_remote(path)
     elif parsed := parse_target(target):
         host, nwo, ssh = parsed
-        host = ssh_hostname(host) if ssh else host
+        host = remote_host(host, ssh)
     else:
         raise GitHubError(f"can't tell which repo {target} is: give owner/repo, a URL or a local checkout")
     url = (rest(host, "GET", f"repos/{nwo}") or {}).get("html_url") or ""
@@ -346,7 +354,7 @@ def resolve(target):
 
 # Signing in. A host's token comes from the environment, as gh read it, or from the sign-in saved on this machine.
 SIGNINS = {}  # host -> its saved sign-in {"token", "refresh", "expires", "via"}, or None: read once a run
-REJECTED = set()  # tokens GitHub has answered 401 to: never sent again this run
+REJECTED = set()  # (host, token) GitHub has answered 401 to: never sent there again this run
 REFUSED = set()  # hosts whose last token GitHub refused, until they're signed in to again
 SIGNED_OUT = []  # called with a host once its token stops working, so the window can ask for a sign-in
 SIGNIN_LOCK = threading.RLock()
@@ -373,12 +381,12 @@ def credentials(host):
     """The token to send to host, or None: the environment's wins, as it did with gh."""
     token = env_token(host)[1]
     if token:
-        return None if token in REJECTED else token
+        return None if (host, token) in REJECTED else token
     saved = signin(host)
     if saved and saved.get("expires") and saved["expires"] - 60 < time.time():
         refresh(host, saved["token"])  # an expiring token about to: renew it first
         saved = signin(host)
-    return saved["token"] if saved and saved["token"] not in REJECTED else None
+    return saved["token"] if saved and (host, saved["token"]) not in REJECTED else None
 
 
 def signed_in(host):
@@ -428,18 +436,19 @@ def refresh(host, token):
 
 
 def rejected(host, token):
-    """GitHub answered 401 to token: stop sending it, forget it if it's the saved one, and say host is signed out.
-    Once per token, so a run of failing requests says so once."""
+    """GitHub answered 401 to token: stop sending it there, forget it if it's the saved one, and say host is signed
+    out. Once per token, so a run of failing requests says so once. Returns where the saved one couldn't be
+    removed from, or "" if there's nothing left behind."""
     with SIGNIN_LOCK:
-        if not token or token in REJECTED:
-            return
-        REJECTED.add(token)
+        if not token or (host, token) in REJECTED:
+            return ""
+        REJECTED.add((host, token))
         REFUSED.add(host)
         saved = signin(host)
-        if saved and saved["token"] == token:
-            delete_signin(host)
+        stuck = delete_signin(host) if saved and saved["token"] == token else ""
     for told in list(SIGNED_OUT):
         told(host)
+    return stuck
 
 
 class SignInFailed(Exception):
@@ -495,9 +504,10 @@ def use(host, saved):
     try:
         who = account(host)
     except GitHubError as e:
-        delete_signin(host)
-        raise SignInFailed(f"GitHub didn't accept that token ({e})." if isinstance(e, Unauthorized)
-                           else f"Couldn't check the sign-in: {e}") from None
+        stuck = delete_signin(host)
+        raise SignInFailed((f"GitHub didn't accept that token ({e})." if isinstance(e, Unauthorized)
+                            else f"Couldn't check the sign-in: {e}")
+                           + (f" It's still saved in {stuck}: sign out to try again." if stuck else "")) from None
     return who
 
 
@@ -537,8 +547,10 @@ def use_gh(host):
 
 
 def sign_out(host):
-    """Forget host's saved sign-in, here and in the keychain."""
-    delete_signin(host)
+    """Forget host's saved sign-in, here and in the keychain. SignInFailed, still signed in, if it can't be removed:
+    it would only come back at the next start."""
+    if stuck := delete_signin(host):
+        raise SignInFailed(f"Couldn't remove the saved sign-in from {stuck}, so it's still signed in.")
 
 
 def account(host):
@@ -579,8 +591,8 @@ def keychain(action, host, secret=None):
         store = ["-i"], f"add-generic-password -U -s {KEYCHAIN} -a {host} -w {secret}\n"
     else:
         tool = shutil.which("secret-tool")
-        if not tool:
-            return None
+        if not tool:  # no keychain: nothing was kept in one, so there's nothing to delete
+            return True if action == "delete" else None
         where = ["service", KEYCHAIN, "host", host]
         find, gone, delete = ["lookup", *where], 1, ["clear", *where]
         store = ["store", f"--label=prherd: {host}", *where], secret  # secret-tool reads it from stdin
@@ -690,18 +702,25 @@ def save_signin(host, saved):
             write_token_file(dict(token_file(), **{host: secret}))
             where = TOKENS
         SIGNINS[host] = dict(saved, where=where)
-        REJECTED.discard(saved["token"])
+        REJECTED.discard((host, saved["token"]))
         REFUSED.discard(host)
 
 
 def delete_signin(host):
+    """Forget host's saved sign-in. Returns where it couldn't be removed from, or "" once it's gone: until then it
+    stays signed in here, since it would come back at the next start."""
     with SIGNIN_LOCK:
-        keychain("delete", host)
+        stuck = [] if keychain("delete", host) else [WHERE]
         saved = token_file()
         if host in saved:
             del saved[host]
-            write_token_file(saved)
-        SIGNINS[host] = None
+            try:
+                write_token_file(saved)
+            except OSError:
+                stuck.append(TOKENS)
+        if not stuck:
+            SIGNINS[host] = None
+        return " or ".join(stuck)
 
 
 def is_bot(item):
@@ -805,6 +824,8 @@ def merge(repo, pr, mode, live=lambda: True):
             return "merge queued behind required checks" if not mode else "not merged — already in the merge queue"
         if state["state"] == "MERGED":
             return "not merged — already merged"
+        if not live():  # set inactive or removed while the merge state was asked for
+            return stopped
         if state.get("isMergeQueueEnabled") and mode != "admin":  # only an admin merge skips a required queue
             graphql(host, ENABLE_AUTO, id=state["id"], sha=pr["headRefOid"])
             return ("merge queued behind required checks" if not mode else
@@ -2488,8 +2509,8 @@ class SignIn:
         ttk.Label(page, style="Muted.TLabel", wraplength=self.WIDTH, justify="left", text=(
             "prherd opens GitHub in your browser. Enter the code below there, and approve prherd's access."
             if self.browser else
-            f"Paste a personal access token for {host}. A classic token needs the repo and workflow scopes; a"
-            " fine-grained one, read and write access to pull requests, issues, contents and workflows."
+            f"Paste a personal access token for {host}: a classic token with the repo and workflow scopes."
+            " Fine-grained tokens can't read check suites, which prherd needs to tell when a PR was pushed."
         )).pack(anchor="w", pady=(4, 0))
         body = ttk.Frame(page)
         body.pack(fill="x", pady=(16, 0))
@@ -2849,6 +2870,7 @@ class App:
         self.signing = None  # the sign-in window, while it's open
         self.signed_out = set()  # hosts with no working sign-in: their repos aren't polled until there's one
         self.accounts = {}  # host -> account() for it, or what went wrong asking, as Settings last heard
+        self.adding = {}  # host -> repos asked for there that need a sign-in first: added once there is one
         SIGNED_OUT.append(lambda host: self.events.put(("signed out", host)))  # from a worker, on a 401
         self.prefs = None  # the settings window, while it's open
         self.followers = []  # see tell()
@@ -3696,6 +3718,8 @@ class App:
 
     def signed_in(self, host, who):
         self.signed_out.discard(host)
+        for target in self.adding.pop(host, []):
+            self.bg(self.add_repo, target)
         self.accounts[host] = who
         if host == default_host():
             self.show_account(who["login"])
@@ -3704,12 +3728,26 @@ class App:
         self.tell("account", host)
         self.poll_now()
 
-    def sign_out(self, host):
+    def sign_out(self, host, who=None):
+        """Sign out of host; who is account() for it, to show again with the reason if it can't be done."""
         def run():
-            sign_out(host)
-            self.events.put(("signed out", host))
+            try:
+                sign_out(host)
+            except SignInFailed as e:
+                self.events.put(("sign out failed", host, who, str(e)))
+            else:
+                self.events.put(("signed out", host))
 
         self.bg(run)
+
+    def sign_out_failed(self, host, who, why):
+        self.log(f"{host}: couldn't sign out: {why}")
+        if isinstance(who, dict):
+            self.accounts[host] = dict(who, problem=why)
+            self.tell("account", host, self.accounts[host])
+        else:
+            self.accounts.pop(host, None)
+            self.tell("account", host)  # ask GitHub again
 
     def control(self, **change):
         """A merge control changed: tell the workers, show what it means, save it."""
@@ -3761,6 +3799,8 @@ class App:
             repo = resolve(target)
         except Exception as e:
             self.events.put(("tell", "unadded", target, e))
+            if isinstance(e, Unauthorized):  # a host there's no sign-in for yet: ask for one, then add it
+                self.events.put(("sign in to add", e.host, target))
             return self.log(f"can't add {target}: {e}")
         self.show(repo, wake=True)  # asked for by name: if it's listed as inactive, it's watched again
 
@@ -3924,6 +3964,13 @@ class App:
                 self.tell("account", rest[0])
             elif kind == "signed in":
                 self.signed_in(*rest)
+            elif kind == "sign in to add":
+                host, target = rest
+                self.adding.setdefault(host, []).append(target)
+                if not self.signing:
+                    self.sign_in(host, paste=host != "github.com")
+            elif kind == "sign out failed":
+                self.sign_out_failed(*rest)
             elif kind == "tell":
                 self.tell(*rest)
             elif kind == "merged":
@@ -4817,6 +4864,8 @@ class Settings:
                 missing = [scope for scope in SCOPES if who["scopes"] is not None and scope not in who["scopes"]]
                 if missing:
                     help += f". Missing {', '.join(missing)}: sign in again to grant it."
+                if who.get("problem"):
+                    help += f"\n{who['problem']}"
             else:
                 help = who if isinstance(who, str) else "Checking…"
             row = self.row(card, host, help, image=self.app.icon("person", "text-3", 18))
@@ -4847,9 +4896,10 @@ class Settings:
             return f"Couldn't check: {e}"
 
     def sign_out(self, host):
+        who = self.app.accounts.get(host)
         self.app.accounts[host] = "Signing out…"
         self.show_accounts()
-        self.app.sign_out(host)
+        self.app.sign_out(host, who)
 
     def build_codex(self, pane):
         app = self.app
