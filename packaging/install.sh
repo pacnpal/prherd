@@ -60,10 +60,13 @@ case "$kind" in
     share="${XDG_DATA_HOME:-$HOME/.local/share}"
     mkdir -p "$share/applications" "$HOME/.local/bin"
     rm -rf "$share/prherd"
-    tar -xzf "$tmp/$file" -C "$share"
+    (cd "$share" && tar -xzf "$tmp/$file")  # GNU tar reads escapes in a -C path
     ln -sf "$share/prherd/prherd" "$HOME/.local/bin/prherd"
-    sed -e "s|^Exec=.*|Exec=$share/prherd/prherd|" -e "s|^Icon=.*|Icon=$share/prherd/prherd.png|" \
-      "$share/prherd/prherd.desktop" > "$share/applications/prherd.desktop"
+    # Exec takes a quoted path, escaped per the Desktop Entry spec, so a space in it still works.
+    exe=$(printf '%s' "$share/prherd/prherd" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g')
+    { grep -v -e '^Exec=' -e '^Icon=' "$share/prherd/prherd.desktop"
+      printf 'Exec="%s"\nIcon=%s\n' "$exe" "$share/prherd/prherd.png"
+    } > "$share/applications/prherd.desktop"
     case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "Add ~/.local/bin to your PATH to run prherd from a terminal." ;; esac ;;
 esac
 echo "Installed prherd $version. Open it from your app menu, or run prherd."
