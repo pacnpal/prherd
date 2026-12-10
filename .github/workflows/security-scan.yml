@@ -1,0 +1,74 @@
+name: Security Scan
+
+# Scans the web version's image with Trivy for fixable critical and high vulnerabilities. Docker Image runs it on
+# each image it pushes; the weekly run rescans latest, since new vulnerabilities turn up in old images. A
+# release's and the weekly results go to the Security tab, under one category so a later scan closes what's fixed.
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'  # Mondays, off the hour
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      image:
+        required: true
+        type: string
+      upload:
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Trivy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    env:
+      IMAGE: ${{ inputs.image || format('ghcr.io/{0}:latest', github.repository) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Is there an image yet
+        id: found
+        # Until the first release publishes one, the weekly run has nothing to scan.
+        run: |-
+          if docker manifest inspect "$IMAGE" >/dev/null 2>&1; then echo "yes=true" >> "$GITHUB_OUTPUT"
+          else echo "No $IMAGE yet; nothing to scan." >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Run Trivy
+        if: steps.found.outputs.yes == 'true'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          # SARIF output ignores the severity filter without this.
+          limit-severities-for-sarif: true
+
+      - name: Upload to the Security tab
+        # A hand-run dev or beta build may be of any branch: its results stay in this log, off main's alerts.
+        # The weekly and hand-run scans have no inputs, and always upload.
+        if: always() && steps.found.outputs.yes == 'true' && (!inputs.image || inputs.upload) && hashFiles('trivy-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: trivy-results.sarif
+          ref: refs/heads/main
+          sha: ${{ github.sha }}
+          category: prherd-image

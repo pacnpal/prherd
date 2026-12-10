@@ -16,7 +16,7 @@ gh workflow run release.yml --repo pacnpal/prherd --ref main -f version=1.2.0
   (`gh release view --repo pacnpal/prherd --json tagName`) and ask which one to use.
 - The workflow tags `v<version>` on the commit it runs on, builds macOS (arm64, x64),
   Windows (x64, arm64, x86; installer and zip) and Linux (x64, arm64; tar.gz, deb, rpm, pacman,
-  AppImage, plus install.sh),
+  AppImage, plus install.sh), and the web version's Docker image (pushed to ghcr.io/pacnpal/prherd),
   signs and notarizes the macOS apps, writes the notes and publishes the release. It
   refuses a tag that already exists. It never runs on its own: not on a push, a tag or a
   merge.
@@ -28,3 +28,13 @@ gh workflow run release.yml --repo pacnpal/prherd --ref main -f version=1.2.0
 
 See [docs/releasing.md](docs/releasing.md) for the secrets the workflow needs and what it
 builds.
+
+## The web version
+
+`backend/` (FastAPI) and `frontend/` (SvelteKit) are the web version, built into one image by `Dockerfile`.
+The backend imports `prherd.py` as its engine, so a change there can break it: `make test` runs all three
+suites. See [docs/web.md](docs/web.md).
+
+- Its image is published only by the Release workflow, through `docker-image.yml`. Running Docker Image by
+  hand makes a `dev-` or `beta-` image, never a release's tags; do that only when asked, like a release.
+- The UI copies mcpelevator's design: its layout, tokens, themes and components. Keep new pages in that style.

@@ -1,0 +1,51 @@
+services:
+  prherd:
+    build: .
+    image: prherd:latest
+    container_name: prherd
+    # Published on the host's loopback only: open http://127.0.0.1:8080 on this machine. To reach it from
+    # another device, put a tunnel or reverse proxy that does its own sign-in in front (Tailscale, Cloudflare
+    # Tunnel) and name it in PRHERD_ALLOWED_HOSTS. Don't just change this to "8080:8080": PRHERD_TRUSTED_PROXIES
+    # below treats whatever arrives through Docker's gateway as this machine, so an off-host request would get in
+    # without a token. To bind off-host, drop PRHERD_TRUSTED_PROXIES; the sign-in token then turns on.
+    ports:
+      - "127.0.0.1:8080:8080"
+    # --- LAN access with host networking (Unraid, a NAS) -----------------------------------------------------
+    # Uncomment network_mode and PRHERD_ALLOW_PRIVATE_LAN, and comment out ports, networks and
+    # PRHERD_TRUSTED_PROXIES. The container then sees each client's real address, so only devices on the local
+    # network get in, and only with the sign-in token printed to the log on first start. Linux only.
+    # network_mode: host
+    networks:
+      - prherd
+    volumes:
+      - prherd-data:/data
+    environment:
+      - PRHERD_HOST=0.0.0.0
+      # A request from this machine reaches the container from the compose network's gateway, fixed below.
+      # Trust only that one address, never the whole network: safe only while the port is on 127.0.0.1.
+      - PRHERD_TRUSTED_PROXIES=${PRHERD_GATEWAY:-172.21.0.1}/32
+      # - PRHERD_ALLOW_PRIVATE_LAN=true
+      # Repositories to watch from the start, each as the connected account that can merge there. More can be
+      # added in the UI.
+      # - PRHERD_REPOS=owner/repo owner/other
+      # A token for github.com, used as the default account. Connecting accounts in the UI works without it.
+      # - GH_TOKEN=${GH_TOKEN}
+      # A GitHub Enterprise Server host's token: GH_HOST names the host.
+      # - GH_ENTERPRISE_TOKEN=${GH_ENTERPRISE_TOKEN}
+      # - GH_HOST=github.example.com
+      # The user and group that own /data, as on the host (Unraid: 99 and 100).
+      # - PUID=10001
+      # - PGID=10001
+    restart: unless-stopped
+
+networks:
+  prherd:
+    # A fixed subnet keeps the gateway, the one trusted address above, the same. Change PRHERD_SUBNET and
+    # PRHERD_GATEWAY together if 172.21.0.0/24 is already in use here.
+    ipam:
+      config:
+        - subnet: ${PRHERD_SUBNET:-172.21.0.0/24}
+          gateway: ${PRHERD_GATEWAY:-172.21.0.1}
+
+volumes:
+  prherd-data:

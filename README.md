@@ -54,6 +54,16 @@ account with merge rights on the repos, and you sign in once from the window (se
   for Apple silicon (`arm64`) or Intel (`x64`).
 
   Each build is self-contained, so it needs no Python.
+- **Docker (the web version):** prherd with a browser UI, to run all the time on a server or a NAS:
+
+  ```sh
+  docker run -d --name prherd -p 127.0.0.1:8080:8080 -v prherd-data:/data \
+    -e PRHERD_TRUSTED_PROXIES=172.17.0.1/32 ghcr.io/pacnpal/prherd:latest
+  ```
+
+  Or `docker compose up -d` from a checkout. Then open <http://127.0.0.1:8080> and connect a GitHub
+  account. It has the window's features, several GitHub accounts at once, and browser notifications. See
+  [docs/web.md](docs/web.md) for reaching it from other devices and for its settings.
 - **Run from source:** Python 3 with tkinter (the python.org macOS installer includes
   it), then `./prherd.py`.
 

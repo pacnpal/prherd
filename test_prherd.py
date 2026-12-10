@@ -1590,6 +1590,32 @@ class Test(unittest.TestCase):
         self.assertNotIn("github.com", ca.REFUSED)
         self.assertEqual((ca.credentials("github.com"), ca.load_signin("github.com")["token"]), ("new", "new"))
 
+    def test_accounts_keep_their_own_sign_ins_refusals_and_rate_limits(self):
+        # The web version's accounts: each request goes out with the account in use's token, and a 401 or a rate
+        # limit for one leaves the host's own sign-in, and $GH_TOKEN, alone.
+        with ca.as_account("work"):
+            self.assertEqual(ca.env_token("github.com"), (None, None))
+            ca.save_signin("github.com", {"token": "work-token", "via": "browser"})
+        self.assertEqual(set(self.keychain), {"github.com@work"})
+        sent = []
+
+        def send(method, url, body=None, headers=None):
+            sent.append(headers["Authorization"])
+            if headers["Authorization"] == "Bearer work-token":
+                return response(401, {"message": "Bad credentials"})
+            return response(200, ME)
+
+        with mock.patch.object(ca, "send", send):
+            with ca.as_account("work"), self.assertRaises(ca.Unauthorized):
+                ca.rest("github.com", "GET", "user")
+            self.assertEqual(ca.rest("github.com", "GET", "user"), ME)
+        self.assertEqual(sent, ["Bearer work-token", "Bearer test-token"])
+        self.assertEqual((ca.REFUSED, ca.SIGNINS["github.com@work"]), ({"github.com@work"}, None))
+        ca.HELD["github.com@work"] = time.time() + 600
+        with ca.as_account("work"), self.assertRaisesRegex(ca.GitHubError, "^rate limited"):
+            ca.held("github.com")
+        ca.held("github.com")  # not the host's own
+
     def test_a_newer_sign_in_in_the_file_wins_over_an_older_keychain_one(self):
         os.environ["GH_TOKEN"] = ""
         ca.save_signin("github.com", {"token": "old", "via": "browser"})

@@ -15,6 +15,8 @@ A PR labeled do-not-merge is never merged, whatever Codex says.
 import argparse
 import base64
 import calendar
+import contextlib
+import contextvars
 import functools
 import http.client
 import json
@@ -149,7 +151,7 @@ def send(method, url, body=None, headers=None):
         raise GitHubError(f"can't reach {urllib.parse.urlsplit(url).hostname}: {reason}") from None
 
 
-HELD = {}  # host -> time.time() until which a rate limit holds every request to it
+HELD = {}  # slot(host) -> time.time() until which a rate limit holds every request to it with that sign-in
 
 
 def rate_limited(status, headers, raw):
@@ -172,7 +174,7 @@ def rate_limited(status, headers, raw):
 
 def held(host):
     """Fail at once while a long rate limit holds host: asking again would only extend it."""
-    until = HELD.get(host, 0)
+    until = HELD.get(slot(host), 0)
     if until > time.time():
         raise GitHubError(f"rate limited by GitHub until {time.strftime('%H:%M', time.localtime(until))}")
 
@@ -200,7 +202,7 @@ def call(host, method, url, body=None, once=False):
         held(host)
         token = credentials(host)
         if not token:  # nothing prherd does works signed out, and asking anyway spends the address's rate limit
-            raise Unauthorized(f"GitHub rejected the sign-in for {host}; sign in again" if host in REFUSED else
+            raise Unauthorized(f"GitHub rejected the sign-in for {host}; sign in again" if slot(host) in REFUSED else
                                f"not signed in to {host}", host)
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
                    "User-Agent": f"prherd/{__version__}", "Authorization": f"Bearer {token}"}
@@ -223,7 +225,7 @@ def call(host, method, url, body=None, once=False):
         wait = rate_limited(status, head, raw)
         if wait is not None:
             if wait > RATE_WAIT or attempt == 2:
-                HELD[host] = time.time() + max(wait, RATE_WAIT)
+                HELD[slot(host)] = time.time() + max(wait, RATE_WAIT)
                 held(host)
             if once:
                 raise GitHubError("rate limited by GitHub; not merging until the next poll")
@@ -364,18 +366,40 @@ def resolve(target):
 
 
 # Signing in. A host's token comes from the environment, as gh read it, or from the sign-in saved on this machine.
-SIGNINS = {}  # host -> its saved sign-in {"token", "refresh", "expires", "via"}, or None: read once a run
-REJECTED = set()  # (host, token) GitHub has answered 401 to: never sent there again this run
-REFUSED = set()  # hosts whose last token GitHub refused, until they're signed in to again
+# The window has one account a host. The web version keeps several: requests go out as the account ACCOUNT names,
+# saved apart from the host's own sign-in under host@account, with its own refusals and rate limits.
+ACCOUNT = contextvars.ContextVar("prherd_account", default="")  # "" is the host's own sign-in
+SIGNINS = {}  # slot -> its saved sign-in {"token", "refresh", "expires", "via"}, or None: read once a run
+REJECTED = set()  # (slot, token) GitHub has answered 401 to: never sent there again this run
+REFUSED = set()  # slots whose last token GitHub refused, until they're signed in to again
 SIGNED_OUT = []  # called with a host once its token stops working, so the window can ask for a sign-in
 SIGNIN_LOCK = threading.RLock()
 KEYCHAIN = "prherd"  # the service the sign-ins are saved under in the keychain, each under its host
 WHERE = {"darwin": "the macOS Keychain", "win32": "Windows Credential Manager"}.get(sys.platform, "your keyring")
 
 
+def slot(host):
+    """Where the account in use keeps its sign-in, refusals and rate limits: host, or host@account."""
+    name = ACCOUNT.get()
+    return f"{host}@{name}" if name else host
+
+
+@contextlib.contextmanager
+def as_account(name):
+    """Send this thread's requests as one of a host's accounts ("" for the host's own sign-in)."""
+    token = ACCOUNT.set(name or "")
+    try:
+        yield
+    finally:
+        ACCOUNT.reset(token)
+
+
 def env_token(host):
     """(variable, token) from the environment as gh reads it: GH_TOKEN or GITHUB_TOKEN for github.com and GHE.com,
-    GH_ENTERPRISE_TOKEN or GITHUB_ENTERPRISE_TOKEN for a GitHub Enterprise Server. (None, None) if unset."""
+    GH_ENTERPRISE_TOKEN or GITHUB_ENTERPRISE_TOKEN for a GitHub Enterprise Server. (None, None) if unset, or while
+    a named account is in use: the environment's token is the host's own."""
+    if ACCOUNT.get():
+        return None, None
     names = (("GH_TOKEN", "GITHUB_TOKEN") if host == "github.com" or host.endswith(".ghe.com")
              else ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"))
     return next(((name, os.environ[name]) for name in names if os.environ.get(name)), (None, None))
@@ -383,21 +407,22 @@ def env_token(host):
 
 def signin(host):
     with SIGNIN_LOCK:
-        if host not in SIGNINS:
-            SIGNINS[host] = load_signin(host)
-        return SIGNINS[host]
+        key = slot(host)
+        if key not in SIGNINS:
+            SIGNINS[key] = load_signin(host)
+        return SIGNINS[key]
 
 
 def credentials(host):
     """The token to send to host, or None: the environment's wins, as it did with gh."""
     token = env_token(host)[1]
     if token:
-        return None if (host, token) in REJECTED else token
+        return None if (slot(host), token) in REJECTED else token
     saved = signin(host)
     if saved and saved.get("expires") and saved["expires"] - 60 < time.time():
         refresh(host, saved["token"])  # an expiring token about to: renew it first
         saved = signin(host)
-    return saved["token"] if saved and (host, saved["token"]) not in REJECTED else None
+    return saved["token"] if saved and (slot(host), saved["token"]) not in REJECTED else None
 
 
 def signed_in(host):
@@ -456,12 +481,13 @@ def rejected(host, token):
     one and say host is signed out; one already replaced by a new sign-in changes nothing else. Once per token, so a
     run of failing requests says so once. Returns where the saved one couldn't be removed from, or ""."""
     with SIGNIN_LOCK:
-        if not token or (host, token) in REJECTED:
+        key = slot(host)
+        if not token or (key, token) in REJECTED:
             return ""
-        REJECTED.add((host, token))
+        REJECTED.add((key, token))
         if token != active_token(host):
             return ""
-        REFUSED.add(host)
+        REFUSED.add(key)
         stuck = delete_signin(host) if not env_token(host)[1] else ""
     for told in list(SIGNED_OUT):
         told(host)
@@ -697,9 +723,10 @@ def write_token_file(saved):
 def load_signin(host):
     """host's saved sign-in from the file, else the keychain. None if there's neither. The file's is the newer: a
     save goes there only when the keychain refused it, and one the keychain takes removes it from the file."""
-    secret, where = token_file().get(host), TOKENS
+    key = slot(host)
+    secret, where = token_file().get(key), TOKENS
     if not secret:
-        secret, where = keychain("read", host), WHERE
+        secret, where = keychain("read", key), WHERE
     try:
         saved = json.loads(base64.b64decode(secret)) if isinstance(secret, str) and secret else None
     except ValueError:
@@ -714,33 +741,35 @@ def save_signin(host, saved):
     saved = {key: saved.get(key) for key in ("token", "refresh", "expires", "via")}
     secret = base64.b64encode(json.dumps(saved).encode()).decode()
     with SIGNIN_LOCK:
-        if keychain("save", host, secret):
-            where, others = WHERE, {k: v for k, v in token_file().items() if k != host}
+        key = slot(host)
+        if keychain("save", key, secret):
+            where, others = WHERE, {k: v for k, v in token_file().items() if k != key}
             if others != token_file():
                 write_token_file(others)
         else:
-            write_token_file(dict(token_file(), **{host: secret}))
+            write_token_file(dict(token_file(), **{key: secret}))
             where = TOKENS
-        SIGNINS[host] = dict(saved, where=where)
-        REJECTED.discard((host, saved["token"]))
-        REFUSED.discard(host)
+        SIGNINS[key] = dict(saved, where=where)
+        REJECTED.discard((key, saved["token"]))
+        REFUSED.discard(key)
 
 
 def delete_signin(host):
     """Forget host's saved sign-in. Returns where it couldn't be removed from, or "" once it's gone: until then it
     stays signed in here, since it would come back at the next start."""
     with SIGNIN_LOCK:
+        key = slot(host)
         # Even one kept in the file can have an older one in the keychain behind it, which would come back.
-        stuck = [] if keychain("delete", host) else [WHERE]
+        stuck = [] if keychain("delete", key) else [WHERE]
         saved = token_file()
-        if host in saved:
-            del saved[host]
+        if key in saved:
+            del saved[key]
             try:
                 write_token_file(saved)
             except OSError:
                 stuck.append(TOKENS)
         if not stuck:
-            SIGNINS[host] = None
+            SIGNINS[key] = None
         return " or ".join(stuck)
 
 
