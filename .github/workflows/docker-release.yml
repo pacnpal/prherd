@@ -1,16 +1,17 @@
 name: Docker Release
 
-# Publishes the web version's own GitHub release, docker-v<version>, next to the desktop release v<version>. A free
-# OpenRouter model (pacnpal/free-ai-release-notes) writes its title and notes from the same commits as the desktop
+# The web version's side of a release: builds the image and pushes it to GHCR (docker-image.yml), then publishes
+# its own GitHub release, docker-v<version>, next to the desktop release v<version>. A free OpenRouter model
+# (pacnpal/free-ai-release-notes) writes that release's title and notes from the same commits as the desktop
 # release, but only about the web version: the backend, the frontend, the image and its settings.
 #
-# This doesn't touch the image's tags: docker-image.yml tags it latest (and X.Y.Z, X.Y, X). What stays with the
-# desktop release is GitHub's "Latest release" badge on the Releases page, since releases/latest/download/install.sh
-# in the README needs the release that has install.sh attached.
+# The image is tagged X.Y.Z, and latest, X.Y and X (beta for a prerelease) when it's the newest release in that
+# line. GitHub's "Latest release" badge on the Releases page is a different thing, and it stays on the desktop
+# release, since releases/latest/download/install.sh in the README needs the release that has install.sh attached.
 #
-# Release calls this once the image is pushed. Run by hand (Actions -> Docker Release -> Run workflow) with a
-# version that's already released, it writes that version's Docker notes, or rewrites them if they exist. It
-# refuses a version with no v<version> tag or no image on GHCR.
+# Release calls this once the desktop release is published. Run by hand (Actions -> Docker Release -> Run
+# workflow) with a version that's already released, it builds that version's tagged commit, pushes the image and
+# writes the Docker notes, or rewrites them if they exist. It refuses a version with no v<version> tag.
 #
 # Secrets: OPENROUTER_API_KEY.
 
@@ -49,20 +50,21 @@ env:
   SEMVER_RE: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
 
 jobs:
-  notes:
-    name: ${{ (inputs.publish || !inputs.commit) && 'Publish the Docker release' || 'Write the Docker notes (dry run)' }}
+  version:
+    name: Work out the release
     runs-on: ubuntu-latest
-    concurrency:
-      group: docker-release-${{ inputs.version }}
-      cancel-in-progress: false
-    permissions:
-      contents: write  # create the release, and read GitHub's generated notes as context
-      packages: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      target: ${{ steps.v.outputs.target }}
+      previous: ${{ steps.v.outputs.previous }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      publish: ${{ steps.v.outputs.publish }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0  # every tag and commit: the notes cover the commits since the last release
+          fetch-depth: 0  # every tag and commit
           persist-credentials: false
 
       - name: Work out the release
@@ -81,7 +83,7 @@ jobs:
             # Called by Release: its tag may not exist yet (a dry run), so use the commit it gave.
             target="$COMMIT"; prerelease="$CALLED_PRERELEASE"; publish="$CALLED_PUBLISH"
           else
-            # By hand: the desktop release has to exist already, and this goes on its commit.
+            # By hand: the desktop release has to exist already, and the image is built from its commit.
             if ! target=$(git rev-parse -q --verify "refs/tags/v$version^{commit}"); then
               echo "::error::there's no v$version tag; release it with the Release workflow first"; exit 1
             fi
@@ -95,31 +97,49 @@ jobs:
             echo "previous=$previous"; echo "prerelease=$prerelease"; echo "publish=$publish"
           } | tee -a "$GITHUB_OUTPUT"
 
-      - name: Log in to GHCR
-        if: steps.v.outputs.publish == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+  image:
+    name: Image
+    needs: version
+    # Every run that pushes a release image goes one at a time, by hand or from Release, so two can't race
+    # latest, X.Y and X. A dry run pushes nothing and gets a group of its own.
+    concurrency:
+      group: ${{ needs.version.outputs.publish == 'true' && 'docker-release-image' || format('docker-dry-run-{0}', github.run_id) }}
+      cancel-in-progress: false
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+      publish: ${{ needs.version.outputs.publish == 'true' }}
+      prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
+      commit: ${{ needs.version.outputs.target }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
 
-      - name: The image is there
-        if: steps.v.outputs.publish == 'true'
-        env:
-          VERSION: ${{ steps.v.outputs.version }}
-        run: |-
-          docker manifest inspect "$IMAGE:$VERSION" >/dev/null \
-            || { echo "::error::$IMAGE:$VERSION isn't on GHCR, so there's nothing to write notes for"; exit 1; }
+  notes:
+    name: ${{ needs.version.outputs.publish == 'true' && 'Publish the Docker release' || 'Write the Docker notes (dry run)' }}
+    needs: [version, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # create the release, and read GitHub's generated notes as context
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # the notes cover the commits since the last release
+          persist-credentials: false
 
       - name: Write title and notes
         id: notes
         uses: pacnpal/free-ai-release-notes@76e53c73233b9dfc37cb0aff5ed6359d139b4c7c # v1.0.0
         with:
           openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}
-          tag: ${{ steps.v.outputs.tag }}
-          target: ${{ steps.v.outputs.target }}
-          previous-tag: ${{ steps.v.outputs.previous }}
-          title-template: 'Docker v${{ steps.v.outputs.version }} - {title}'
+          tag: ${{ needs.version.outputs.tag }}
+          target: ${{ needs.version.outputs.target }}
+          previous-tag: ${{ needs.version.outputs.previous }}
+          title-template: 'Docker v${{ needs.version.outputs.version }} - {title}'
           append-changelog-link: 'false'  # its compare link would start at a docker-v tag that may not exist
           instructions: |
             These notes are for people who run prherd's web version: the Docker image
@@ -145,7 +165,7 @@ jobs:
 
       - name: Add how to run it
         env:
-          VERSION: ${{ steps.v.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
           NOTES_FILE: ${{ steps.notes.outputs.notes-file }}
           TITLE: ${{ steps.notes.outputs.title }}
         run: |-
@@ -166,13 +186,13 @@ jobs:
           { echo "## $TITLE"; echo; cat "$RUNNER_TEMP/notes.md"; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish
-        if: steps.v.outputs.publish == 'true'
+        if: needs.version.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.v.outputs.tag }}
-          TARGET: ${{ steps.v.outputs.target }}
+          TAG: ${{ needs.version.outputs.tag }}
+          TARGET: ${{ needs.version.outputs.target }}
           TITLE: ${{ steps.notes.outputs.title }}
-          PRERELEASE: ${{ steps.v.outputs.prerelease }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |-
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md"

@@ -17,9 +17,9 @@ name: Release
 #            Debian 11's glibc so they run on Debian 11+, Ubuntu 20.04+ and RHEL 9+, plus
 #            install.sh, which picks the right one
 #   Docker   the web version's image for linux/amd64 and linux/arm64, pushed to ghcr.io/pacnpal/prherd as X.Y.Z
-#            once the release is published (docker-image.yml). X.Y, X and latest (beta for a prerelease)
-#            move only when it's the newest release in that line. Then the image gets its own release,
-#            docker-v<version>, with notes about the web version only (docker-release.yml).
+#            once the release is published, with latest, X.Y and X (beta for a prerelease) when it's the
+#            newest release in that line. Then it gets its own release, docker-v<version>, with notes about
+#            the web version only (docker-release.yml, which calls docker-image.yml).
 #
 # A release that isn't a prerelease then updates prherd's winget package, if the WINGET_TOKEN
 # secret is set (docs/releasing.md).
@@ -379,24 +379,9 @@ jobs:
           [ "$PRERELEASE" = true ] && args+=(--prerelease)
           gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" "${args[@]}"
 
-  image:
-    name: Web version's image
-    needs: [version, release]
-    uses: ./.github/workflows/docker-image.yml
-    with:
-      version: ${{ needs.version.outputs.version }}
-      publish: ${{ needs.version.outputs.release == 'true' }}
-      prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
-      security-events: write
-
-  docker-release:
+  docker:
     name: Docker release
-    needs: [version, image]
+    needs: [version, release]
     uses: ./.github/workflows/docker-release.yml
     with:
       version: ${{ needs.version.outputs.version }}
@@ -407,7 +392,10 @@ jobs:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
     permissions:
       contents: write
-      packages: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
 
   winget:
     name: Update the winget package

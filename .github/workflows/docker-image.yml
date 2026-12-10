@@ -3,8 +3,8 @@ name: Docker Image
 # Lints the Dockerfile, then builds the web version's image for linux/amd64 and linux/arm64 and pushes it to
 # GHCR (ghcr.io/pacnpal/prherd), stamped with its version.
 #
-# A release's image comes only from the Release workflow, which calls this one with the version it tags: never
-# on a push, a tag or a merge. That run tags X.Y.Z, and moves X.Y, X (from 1.0 on) and latest, or beta for a
+# A release's image comes only from Docker Release (docker-release.yml), which Release calls with the version it
+# tags, or which is run by hand for a version that's already out: never on a push, a tag or a merge. That run tags X.Y.Z, and moves X.Y, X (from 1.0 on) and latest, or beta for a
 # prerelease, only when this is the newest release in that line. A backport (1.2.4 after 1.3.0) gets its own
 # tag and leaves the others alone. With publish off (Release's dry run) it builds both architectures and pushes
 # nothing; its summary still shows the tags a real release would get.
@@ -24,6 +24,10 @@ on:
       prerelease:
         required: true
         type: boolean
+      commit:
+        description: Commit to build. Empty builds the commit the run is on.
+        type: string
+        default: ''
   workflow_dispatch:
     inputs:
       channel:
@@ -53,6 +57,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.commit }}
           persist-credentials: false
       - name: Hadolint
         uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
@@ -152,6 +157,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.commit }}
           persist-credentials: false
 
       - name: Set up QEMU
@@ -173,6 +179,9 @@ jobs:
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
+          # The sha- tag and the revision label come from the commit checked out above, which isn't the run's own
+          # commit when an existing version is rebuilt.
+          context: git
           images: ${{ env.IMAGE }}
           flavor: |
             latest=false

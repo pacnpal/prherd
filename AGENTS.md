@@ -36,6 +36,7 @@ builds.
 The backend imports `prherd.py` as its engine, so a change there can break it: `make test` runs all three
 suites. See [docs/web.md](docs/web.md).
 
-- Its image is published only by the Release workflow, through `docker-image.yml`. Running Docker Image by
-  hand makes a `dev-` or `beta-` image, never a release's tags; do that only when asked, like a release.
+- Its image is published only by Docker Release (`docker-release.yml`), which Release calls and which can be run
+  by hand for a version that's already out. Running Docker Image by hand makes a `dev-` or `beta-` image, never a
+  release's tags. Run either only when asked, like a release.
 - The UI copies mcpelevator's design: its layout, tokens, themes and components. Keep new pages in that style.
