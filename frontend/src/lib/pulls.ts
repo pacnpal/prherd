@@ -13,8 +13,9 @@ export function matches(pr: Pull, view: View | undefined, query: string): boolea
 		.every((word) => haystack.includes(word));
 }
 
-export function count(state: State, view: View): number {
-	return state.prs.filter((pr) => matches(pr, view, '')).length;
+/** How many PRs a view lists, in one repo or in all of them. */
+export function count(state: State, view: View, repo = ''): number {
+	return state.prs.filter((pr) => (!repo || pr.repo === repo) && matches(pr, view, '')).length;
 }
 
 /** The listed PRs, grouped under their repo in the sidebar's order; repos with none listed are left out. */

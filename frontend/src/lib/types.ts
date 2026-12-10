@@ -34,6 +34,8 @@ export type Repo = {
 	open: number;
 	polled_at: number | null;
 	polling: boolean;
+	/** GitHub refused the account it's watched as: not polled until it's connected again. */
+	signed_out: boolean;
 };
 
 export type View = { key: string; label: string; icon: string; verdicts: string[] | null };
@@ -51,7 +53,11 @@ export type State = {
 	views: View[];
 	next_poll_in: number | null;
 	merged_today: number;
+	notices: Notice[];
 };
+
+/** What a poll found worth a notification (prherd.notices), newest last. */
+export type Notice = { id: number; kind: 'merged' | 'conflict' | 'failed' | 'cleared'; title: string; body: string; repo: string };
 
 export type LogLine = { id: number; at: number; text: string; kind: string };
 

@@ -62,13 +62,16 @@ def get_state(request: Request, s: Session = Depends(db.get_session)) -> dict:
                           "status": views.repo_status(row.active, snap),
                           "open": len(snap.rows) if snap else 0,
                           "polled_at": snap.polled_at if snap else None,
-                          "polling": watcher.polling == row.id})
+                          "polling": watcher.polling == row.id,
+                          "signed_out": (row.id.split("/", 1)[0], row.account) in watcher.refused})
             for pr, v in snap.rows if snap else []:
                 prs.append(views.pr_row(row.id, pr, v, snap.details.get(pr["number"]), merging, now))
         next_in = None if watcher.next_poll_at is None else max(0, round(watcher.next_poll_at - now))
+        notices = list(watcher.notices)
     return {"version": version(), "settings": conf, "modes": [{"label": l, "value": v} for l, v in prherd.MODES],
             "max_interval": prherd.MAX_INTERVAL, "hosts": hosts(s), "repos": repos, "prs": prs,
-            "views": views.views(), "next_poll_in": next_in, "merged_today": watcher.merged_today()}
+            "views": views.views(), "next_poll_in": next_in, "merged_today": watcher.merged_today(),
+            "notices": notices}
 
 
 @router.get("/log")
@@ -168,6 +171,16 @@ def patch_repo(repo_id: str, body: RepoChange, request: Request, s: Session = De
     else:
         watcher.forget(repo_id)
     return {"id": row.id, "active": row.active, "account": row.account, "can_merge": can_merge}
+
+
+@router.post("/repos/{repo_id:path}/refresh")
+def refresh_repo(repo_id: str, request: Request, s: Session = Depends(db.get_session)) -> dict:
+    """Refresh, as in the window: poll the repo now and show what's found, without merging. The next poll merges."""
+    row = s.get(db.Repo, repo_id)
+    if row is None or not row.active:
+        raise HTTPException(409, f"{repo_id} isn't watched, so it isn't polled.")
+    state(request).watcher.poll_as(row.id, row.account, merging=False)
+    return {"ok": True}
 
 
 @router.delete("/repos/{repo_id:path}")

@@ -119,7 +119,6 @@ def test_merge_now_uses_the_polled_head_and_skips_held(client, monkeypatch):
     assert len(calls) == 1
     log = client.get("/api/log").json()  # newest first, as in the window
     assert ("github.com/o/a#1: merged now (force)", "merge") in [(l["text"], l["kind"]) for l in log]
-    assert client.get("/api/state").json()["merged_today"] == 1
 
 
 def test_other_actions_route_to_prherd(client, monkeypatch):
@@ -151,6 +150,37 @@ def test_watcher_drops_a_repo_set_inactive_mid_poll(client, monkeypatch):
     monkeypatch.setattr(prherd, "poll", poll)
     watcher.poll_one("github.com/o/a")
     assert "github.com/o/a" not in watcher.snapshots
+
+
+def test_polls_notify_as_the_window_does_and_refresh_never_merges(client, monkeypatch):
+    client.post("/api/repos", json={"target": "o/a"})
+    watcher = client.app.state.watcher
+    lists = iter([[(pr(1), None), (pr(2), None)], [(pr(1), "👍"), (pr(2), "merge conflict")], [(pr(2), "merge conflict")]])
+    modes = []
+    monkeypatch.setattr(prherd, "poll", lambda repo, log, mode, details, live: modes.append(mode()) or next(lists))
+    monkeypatch.setattr(prherd, "pr_state", lambda repo, n: {"state": "MERGED", "title": f"PR {n}"})
+    assert client.post("/api/repos/github.com/o/a/refresh").status_code == 200  # the first poll: nothing to compare
+    watcher.poll_as("github.com/o/a", "")
+    watcher.poll_as("github.com/o/a", "")  # #1 left the list, and GitHub says it merged
+    state = client.get("/api/state").json()
+    assert [(n["kind"], n["title"], n["body"]) for n in state["notices"]] == [
+        ("cleared", "Codex cleared #1", "o/a · PR 1"), ("conflict", "Merge conflict on #2", "o/a · PR 2"),
+        ("merged", "Merged #1", "o/a · PR 1")]
+    assert state["merged_today"] == 1  # counted whoever merged it
+    assert modes == [None, "", ""]  # Refresh never merges; the loop merges in Queue mode
+
+    # GitHub stops taking the account: its repos wait for it, rather than every poll failing.
+    monkeypatch.setattr(prherd, "signed_in", lambda host: False)
+    watcher.poll_as("github.com/o/a", "")
+    assert client.get("/api/state").json()["repos"][0]["signed_out"] and len(modes) == 3
+    monkeypatch.setattr(prherd, "signed_in", lambda host: True)
+    watcher.forget("github.com/o/a")  # set inactive and back: what happened meanwhile isn't announced
+    lists = iter([[]])
+    watcher.poll_as("github.com/o/a", "")
+    state = client.get("/api/state").json()
+    assert not state["repos"][0]["signed_out"] and len(state["notices"]) == 3
+    client.patch("/api/repos/github.com/o/a", json={"active": False})
+    assert client.post("/api/repos/github.com/o/a/refresh").status_code == 409
 
 
 def test_merge_mode_follows_auto_merge(client):

@@ -7,6 +7,7 @@
 	import { clearToken } from '#lib/auth.js';
 	import { build } from '#lib/build.svelte.js';
 	import { follow, live } from '#lib/live.svelte.js';
+	import { deliver } from '#lib/notify.svelte.js';
 	import { count } from '#lib/pulls.js';
 	import type { AuthStatus } from '#lib/types.js';
 	import favicon from '#lib/assets/favicon.svg';
@@ -58,6 +59,10 @@
 	});
 
 	const snap = $derived(live.state);
+	$effect(() => {
+		if (snap) deliver(snap.notices);
+	});
+	const signedOut = $derived(Boolean(snap?.repos.some((r) => r.signed_out)));
 	const counts = $derived.by(() => {
 		if (!snap) return undefined;
 		const view = (key: string) => snap.views.find((v) => v.key === key);
@@ -157,12 +162,12 @@
 	<div class="flex flex-1">
 		{#if signedIn && inConsole}
 			<aside class="hidden w-64 shrink-0 border-r border-line bg-surface md:block">
-				<ShellNavigation ready={counts?.ready} attention={counts?.attention} repoCount={snap?.repos.length} />
+				<ShellNavigation ready={counts?.ready} attention={counts?.attention} repoCount={snap?.repos.length} {signedOut} />
 			</aside>
 			<dialog bind:this={drawer} onclose={() => (drawerOpen = false)} aria-label="Navigation" class="shell-drawer">
 				{#if drawerOpen}
 				<button type="button" class="m-3 rounded-lg border border-line px-3 py-1.5" onclick={() => drawer?.close()}>Close navigation</button>
-				<ShellNavigation ready={counts?.ready} attention={counts?.attention} repoCount={snap?.repos.length} onfollow={() => drawer?.close()} />
+				<ShellNavigation ready={counts?.ready} attention={counts?.attention} repoCount={snap?.repos.length} {signedOut} onfollow={() => drawer?.close()} />
 				{/if}
 			</dialog>
 		{/if}

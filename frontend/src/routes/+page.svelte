@@ -3,9 +3,10 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { ACTIONS, run } from '#lib/actions.js';
-	import { errorMessage, pollNow, saveSettings } from '#lib/api.js';
+	import { errorMessage, pollNow, refreshRepo, saveSettings } from '#lib/api.js';
+	import { writeClipboard } from '#lib/clipboard.js';
 	import { live, refresh } from '#lib/live.svelte.js';
-	import { count, grouped, until } from '#lib/pulls.js';
+	import { count, grouped, mergeable, until } from '#lib/pulls.js';
 	import { flashToast } from '#lib/toast.svelte.js';
 	import MergeDialog from '#lib/components/MergeDialog.svelte';
 	import VerdictPill from '#lib/components/VerdictPill.svelte';
@@ -24,9 +25,51 @@
 	const chosen = $derived(listed.filter((pr) => selected.has(pr.id)));
 	const count_ = (key: string) => {
 		const v = snap?.views.find((x) => x.key === key);
-		return snap && v ? count(snap, v) : 0;
+		return snap && v ? count(snap, v, repoFilter) : 0;
 	};
 	const activeRepos = $derived(snap?.repos.filter((r) => r.active) ?? []);
+	const refused = $derived(snap?.repos.filter((r) => r.signed_out) ?? []);
+	const open = $derived(snap ? snap.prs.filter((pr) => !repoFilter || pr.repo === repoFilter).length : 0);
+	// The selection bar offers what would do something, as the window's menu does.
+	const offered = $derived(ACTIONS.filter((a) =>
+		a.action === 'hold' ? chosen.some((pr) => pr.verdict.key !== 'held')
+		: a.action === 'allow' ? chosen.some((pr) => pr.verdict.key === 'held') : true));
+	let search: HTMLInputElement | undefined = $state();
+
+	async function copyLinks() {
+		const ok = await writeClipboard(chosen.map((pr) => pr.url).join('\n'));
+		flashToast(ok ? `Copied ${chosen.length === 1 ? 'the link' : `${chosen.length} links`}.` : "Couldn't copy the links.", ok ? 'info' : 'error');
+	}
+
+	let refreshing = $state('');
+	async function refreshOne(repo: string) {
+		refreshing = repo;
+		try {
+			await refreshRepo(repo);
+		} catch (err) {
+			flashToast(errorMessage(err));
+		} finally {
+			refreshing = '';
+			void refresh();
+		}
+	}
+
+	/** The window's keys: ⌘K, ⌃K or / to search, Esc to clear the search or the selection, ⌘A / ⌃A to select all. */
+	function keys(event: KeyboardEvent) {
+		const typing = event.target instanceof HTMLElement && event.target.matches('input, select, textarea, [contenteditable]');
+		const mod = event.metaKey || event.ctrlKey;
+		if ((mod && event.key === 'k') || (event.key === '/' && !typing)) {
+			event.preventDefault();
+			search?.focus();
+		} else if (event.key === 'Escape' && event.target === search && query) {
+			query = '';
+		} else if (event.key === 'Escape' && !typing && selected.size && !document.querySelector('dialog[open]')) {
+			selected.clear();
+		} else if (mod && event.key === 'a' && !typing && listed.length) {
+			event.preventDefault();
+			selectAll(listed, true);
+		}
+	}
 	let merging: MergeDialog;
 
 	function setParam(key: string, value: string) {
@@ -68,6 +111,7 @@
 		}
 	}
 
+	const SIGNED_OUT = { label: 'Signed out: connect its account again', color: 'var(--color-state-failed)' };
 	const STATUS: Record<RepoStatus, { label: string; color: string }> = {
 		ok: { label: 'Watching', color: 'var(--color-state-running)' },
 		attention: { label: 'Needs attention', color: 'var(--color-state-unhealthy)' },
@@ -80,6 +124,7 @@
 </script>
 
 <svelte:head><title>Pull requests · prherd</title></svelte:head>
+<svelte:window onkeydown={keys} />
 
 <section class="flex flex-col gap-6">
 	<!-- Page heading -->
@@ -88,7 +133,7 @@
 			<h1 class="text-2xl font-semibold tracking-tight text-[var(--color-ink)]">Pull requests</h1>
 			<p class="mt-1 text-sm text-[var(--color-ink-muted)]">
 				{#if snap}
-					{snap.prs.length} open · {count_('ready')} ready · {count_('attention')} {count_('attention') === 1 ? 'needs' : 'need'} attention · {snap.merged_today} merged today
+					{open} open · {count_('ready')} ready · {count_('reviewing')} reviewing · {count_('attention')} {count_('attention') === 1 ? 'needs' : 'need'} attention · {snap.merged_today} merged today
 				{:else}
 					Watch open pull requests and squash-merge each one Codex has cleared
 				{/if}
@@ -126,6 +171,12 @@
 		<div class="flex flex-wrap items-center gap-3 rounded-xl border px-4 py-3" style="border-color: color-mix(in oklab, var(--color-state-starting) 40%, var(--color-line)); background: color-mix(in oklab, var(--color-state-starting) 8%, var(--color-surface));">
 			<p class="mr-auto text-sm text-ink"><strong>Auto-merge is off.</strong> prherd watches and comments on conflicts, but merges nothing on its own.</p>
 			<button type="button" onclick={resume} class="rounded-lg bg-accent px-3 py-2 text-sm font-semibold text-accent-ink">Resume merging</button>
+		</div>
+	{/if}
+	{#if refused.length}
+		<div class="flex flex-wrap items-center gap-3 rounded-xl border px-4 py-3" style="border-color: color-mix(in oklab, var(--color-state-failed) 40%, var(--color-line)); background: color-mix(in oklab, var(--color-state-failed) 8%, var(--color-surface));">
+			<p class="mr-auto text-sm text-ink"><strong>GitHub refused a sign-in.</strong> {refused.map((r) => r.name).join(', ')} {refused.length === 1 ? "isn't" : "aren't"} polled until it's connected again.</p>
+			<a href="/instance/account" class="rounded-lg bg-accent px-3 py-2 text-sm font-semibold text-accent-ink">Connect again</a>
 		</div>
 	{/if}
 	{#if snap?.settings.mode === 'admin'}
@@ -169,6 +220,7 @@
 		<div class="flex flex-col gap-3">
 			<div class="flex flex-wrap items-center gap-2">
 				<input
+					bind:this={search}
 					type="search"
 					bind:value={query}
 					placeholder="Search #, title, branch or author"
@@ -183,7 +235,7 @@
 			<div role="group" aria-label="Views" class="flex flex-wrap gap-2">
 				{#each snap.views as v (v.key)}
 					<button type="button" class="nav-item px-3" aria-pressed={viewKey === v.key} onclick={() => setParam('view', v.key === 'all' ? '' : v.key)}>
-						{v.label}<span class="font-mono text-xs tabular-nums opacity-70">{count(snap, v)}</span>
+						{v.label}<span class="font-mono text-xs tabular-nums opacity-70">{count(snap, v, repoFilter)}</span>
 					</button>
 				{/each}
 			</div>
@@ -192,15 +244,21 @@
 		{#if chosen.length}
 			<div class="sticky top-16 z-30 flex flex-wrap items-center gap-2 rounded-xl border border-line bg-surface p-3">
 				<p class="mr-auto text-sm font-medium text-ink">{chosen.length} selected</p>
-				{#each ACTIONS as a (a.action)}
+				{#each offered as a (a.action)}
 					<button type="button" onclick={() => run(a.action, chosen.map((pr) => pr.id))} class="rounded-lg border border-line px-3 py-1.5 text-sm">{a.label}</button>
 				{/each}
-				<button type="button" onclick={() => merging.open()} class="rounded-lg bg-accent px-3 py-1.5 text-sm font-semibold text-accent-ink">Merge now…</button>
+				<button type="button" onclick={copyLinks} class="rounded-lg border border-line px-3 py-1.5 text-sm">Copy {chosen.length === 1 ? 'link' : 'links'}</button>
+				<button type="button" disabled={!mergeable(chosen).merge.length} onclick={() => merging.open()} class="rounded-lg bg-accent px-3 py-1.5 text-sm font-semibold text-accent-ink disabled:cursor-not-allowed disabled:opacity-50">Merge now…</button>
 				<button type="button" onclick={() => selected.clear()} class="rounded-lg px-2 py-1.5 text-sm text-ink-muted">Clear</button>
 			</div>
 		{/if}
 
-		{#if !groups.length}
+		{#if !activeRepos.length}
+			<div class="rounded-xl border border-dashed border-line bg-surface p-6">
+				<h2 class="font-semibold">Nothing is polled</h2>
+				<p class="mt-1 text-sm text-ink-muted">Every repository is inactive. Switch one on in <a href="/repos" class="text-accent underline">Repositories</a> to watch it.</p>
+			</div>
+		{:else if !groups.length}
 			<div class="rounded-xl border border-dashed border-line bg-surface p-6">
 				<h2 class="font-semibold">No pull requests {query || viewKey !== 'all' || repoFilter ? 'match these filters' : 'open'}</h2>
 				<p class="mt-1 text-sm text-ink-muted">Open pull requests in the watched repositories appear here after each poll.</p>
@@ -208,7 +266,7 @@
 		{/if}
 
 		{#each groups as group (group.repo.id)}
-			{@const status = STATUS[group.repo.status]}
+			{@const status = group.repo.signed_out ? SIGNED_OUT : STATUS[group.repo.status]}
 			<section aria-label={group.repo.name} class="overflow-hidden rounded-xl border border-line bg-surface">
 				<header class="flex flex-wrap items-center gap-3 border-b border-line bg-surface-2 px-4 py-2.5">
 					<input type="checkbox" aria-label="Select all in {group.repo.name}" checked={group.prs.every((pr) => selected.has(pr.id))} onchange={(e) => selectAll(group.prs, e.currentTarget.checked)} class="accent-[var(--color-accent)]" />
@@ -217,11 +275,12 @@
 						<span class="size-1.5 rounded-full" class:animate-pulse-dot={group.repo.polling} style="background-color: {status.color};"></span>
 						{group.repo.polling ? 'Polling' : status.label}
 					</span>
-					<span class="ml-auto font-mono text-xs text-ink-dim tabular-nums">{group.prs.length}</span>
+					<button type="button" onclick={() => refreshOne(group.repo.id)} disabled={refreshing === group.repo.id} aria-busy={refreshing === group.repo.id} title="Poll it now, without merging" class="ml-auto rounded-lg px-2 py-0.5 text-xs text-ink-muted hover:text-ink disabled:opacity-50">{refreshing === group.repo.id ? 'Refreshing…' : 'Refresh'}</button>
+					<span class="font-mono text-xs text-ink-dim tabular-nums">{group.prs.length}</span>
 				</header>
 				<ul class="divide-y divide-line">
 					{#each group.prs as pr (pr.id)}
-						<li class="grid grid-cols-[auto_1fr] items-start gap-3 px-4 py-3 transition hover:bg-surface-2 sm:grid-cols-[auto_1fr_auto]" style={pr.verdict.tone === 'bad' || pr.verdict.tone === 'err' ? 'background: color-mix(in oklab, var(--color-state-failed) 4%, transparent);' : ''}>
+						<li class="grid grid-cols-[auto_1fr] items-start gap-3 px-4 py-3 transition hover:bg-surface-2 sm:grid-cols-[auto_1fr_auto]" style={pr.verdict.tone === 'bad' ? 'background: color-mix(in oklab, var(--color-state-failed) 5%, transparent);' : pr.verdict.tone === 'err' ? 'background: color-mix(in oklab, var(--color-state-unhealthy) 5%, transparent);' : ''}>
 							<input type="checkbox" aria-label="Select #{pr.number}" checked={selected.has(pr.id)} onchange={() => toggle(pr)} class="mt-1 accent-[var(--color-accent)]" />
 							<div class="min-w-0">
 								<a href="/pull?id={encodeURIComponent(pr.id)}" class="block truncate text-sm font-semibold text-ink hover:text-accent">

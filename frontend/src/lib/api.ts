@@ -100,6 +100,7 @@ export const addRepo = (target: string) =>
 	send<Pick<Repo, 'id' | 'name' | 'active' | 'account'> & { can_merge: boolean }>('POST', '/repos', { target });
 export const setRepoActive = (id: string, active: boolean) => send<RepoChange>('PATCH', `/repos/${id}`, { active });
 export const setRepoAccount = (id: string, account: string) => send<RepoChange>('PATCH', `/repos/${id}`, { account });
+export const refreshRepo = (id: string) => send('POST', `/repos/${id}/refresh`);
 export const removeRepo = (id: string) => send('DELETE', `/repos/${id}`);
 export const orderRepos = (order: string[]) => send<string[]>('PUT', '/repos-order', { order });
 

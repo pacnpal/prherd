@@ -6,17 +6,14 @@ state and wakes it. What GitHub said on the last poll of each repo is kept in me
 
 from __future__ import annotations
 
-import re
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
 from app import db
 from app.engine import prherd
-
-MERGED = re.compile(r"(\S+?)#\d+: merged now")
-
 
 @dataclass
 class Snapshot:
@@ -35,6 +32,15 @@ class Watcher:
         self.next_poll_at: float | None = None
         self.polling: str | None = None
         self.merged: tuple[str, dict[str, int]] = ("", {})  # prherd.merged_today()'s tally
+        # What prherd.notices() found worth a notification, newest last, for browsers to show. Each poll is compared
+        # with the repo's last good one (seen), as in the window; failed lookups in a row are counted in streaks.
+        self.notices: deque[dict] = deque(maxlen=100)
+        self.noticed = 0
+        self.seen: dict[str, dict] = {}
+        self.streaks: dict = {}
+        self.refused: set[tuple[str, str]] = set()  # (host, account) GitHub said no to: not polled till it's back
+        # ponytail: one poll at a time, the loop's or a Refresh's, so notices() never compares two at once
+        self.polls = threading.Lock()
         self.thread: threading.Thread | None = None
         prherd.SIGNED_OUT.append(self.signed_out)
 
@@ -42,15 +48,14 @@ class Watcher:
         """prherd says a sign-in stopped working. It's called on the thread that found out, as that account."""
         name = prherd.ACCOUNT.get()
         who = f"@{name}" if name else "the default sign-in"
+        with self.lock:
+            self.refused.add((host, name))
         self.log(f"{host}: GitHub refused {who}; connect it again in GitHub accounts")
 
     def log(self, msg: str) -> None:
         """A line for the activity log: printed for the container log, and kept in SQLite for the UI."""
         print(prherd.stamp(msg), flush=True)
         db.append_log(msg.strip(), prherd.kind_of(msg))
-        if m := MERGED.search(msg):
-            with self.lock:
-                self.merged = prherd.merged_today(self.merged, time.strftime("%F"), m[1])
 
     def merged_today(self) -> int:
         with self.lock:
@@ -69,8 +74,13 @@ class Watcher:
         self.wake.set()
 
     def forget(self, repo: str) -> None:
+        """Drop what was seen of repo: removed, set inactive or moved to another account. Watched again, its first
+        poll is compared with nothing, so what happened meanwhile isn't announced."""
         with self.lock:
             self.snapshots.pop(repo, None)
+            self.seen.pop(repo, None)
+            for key in [key for key in self.streaks if key[0] == repo]:
+                del self.streaks[key]
 
     def merge_mode(self) -> str | None:
         """Asked by prherd.poll() right before each merge: the mode, or None while Auto-merge is off."""
@@ -87,21 +97,35 @@ class Watcher:
             for repo, account in active:
                 if self.halt.is_set():
                     return
-                with prherd.as_account(account):
-                    self.poll_one(repo)
+                self.poll_as(repo, account)
             self.next_poll_at = time.time() + interval
             self.wake.wait(interval)
             self.wake.clear()
 
-    def poll_one(self, repo: str) -> None:
+    def poll_as(self, repo: str, account: str, merging: bool = True) -> None:
+        """Poll repo as account, unless GitHub refused that account: then it waits for it to be connected again,
+        rather than every poll failing. merging=False is Refresh: look now, merge on the next poll."""
+        host = repo.split("/", 1)[0]
+        with prherd.as_account(account):
+            if not prherd.signed_in(host):
+                with self.lock:
+                    self.refused.add((host, account))
+                return
+            with self.lock:
+                self.refused.discard((host, account))
+            self.poll_one(repo, self.merge_mode if merging else lambda: None)
+
+    def poll_one(self, repo: str, merge_mode=None) -> None:
         details: dict[int, dict] = {}
-        with self.lock:
-            self.polling = repo
-        try:
-            rows = prherd.poll(repo, self.log, self.merge_mode, details, lambda: db.is_active(repo))
-        except Exception as e:  # a bug must not stop every other repo's polling
-            self.log(f"{repo}: poll crashed ({e!r}); retrying next poll")
-            rows = None
+        with self.polls:
+            with self.lock:
+                self.polling = repo
+            try:
+                rows = prherd.poll(repo, self.log, merge_mode or self.merge_mode, details, lambda: db.is_active(repo))
+                self.notice(repo, rows)
+            except Exception as e:  # a bug must not stop every other repo's polling
+                self.log(f"{repo}: poll crashed ({e!r}); retrying next poll")
+                rows = None
         with self.lock:
             self.polling = None
             if not db.is_active(repo):  # set inactive or removed while it ran
@@ -111,6 +135,19 @@ class Watcher:
             snap.polled_at, snap.failed = time.time(), rows is None
             if rows is not None:
                 snap.rows, snap.details = rows, details
+
+    def notice(self, repo: str, rows) -> None:
+        """Keep what this poll of repo is worth notifying about, and count its merges, whoever merged them.
+        notices() asks GitHub about each PR that left the list, so it runs as the repo's account."""
+        found = prherd.notices(repo, self.seen.get(repo), rows, self.streaks, state=prherd.pr_state)
+        if rows is not None:  # a listing that failed is no list to compare the next one with
+            self.seen[repo] = {pr["number"]: (pr, v) for pr, v in rows}
+        with self.lock:
+            for kind, title, body in found:
+                if kind == "merged":
+                    self.merged = prherd.merged_today(self.merged, time.strftime("%F"), repo)
+                self.noticed += 1
+                self.notices.append({"id": self.noticed, "kind": kind, "title": title, "body": body, "repo": repo})
 
     def find(self, repo: str, number: int) -> tuple[dict, Any] | None:
         """A PR and its verdict as the last poll saw them."""

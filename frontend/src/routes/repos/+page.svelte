@@ -101,6 +101,7 @@
 		});
 	}
 
+	const SIGNED_OUT = { label: 'Signed out: connect its account again', color: 'var(--color-state-failed)' };
 	const STATUS: Record<RepoStatus, { label: string; color: string }> = {
 		ok: { label: 'Watching', color: 'var(--color-state-running)' },
 		attention: { label: 'Needs attention', color: 'var(--color-state-unhealthy)' },
@@ -151,7 +152,7 @@
 				<h2 class="text-sm font-semibold text-ink-muted">{group.label}</h2>
 				<ul class="divide-y divide-line rounded-xl border border-line bg-surface">
 					{#each group.list as repo, i (repo.id)}
-						{@const status = STATUS[repo.status]}
+						{@const status = repo.signed_out ? SIGNED_OUT : STATUS[repo.status]}
 						<li class="flex flex-wrap items-center gap-3 px-4 py-3">
 							<div class="min-w-0 flex-1">
 								<a href="/?repo={encodeURIComponent(repo.id)}" class="font-mono text-sm font-semibold text-ink hover:text-accent">{repo.name}</a>

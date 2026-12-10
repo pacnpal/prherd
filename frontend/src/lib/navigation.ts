@@ -10,6 +10,7 @@ export const sections: { label: string; items: Link[] }[] = [
 	] },
 	{ label: 'Instance', items: [
 		{ label: 'Merging', href: '/instance/merging' },
+		{ label: 'Notifications', href: '/instance/notifications' },
 		{ label: 'GitHub accounts', href: '/instance/account' }
 	] }
 ];
