@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { grouped, matches, mergeable } from './pulls';
+import { grouped, matches, mergeable, until } from './pulls';
 import type { Pull, State } from './types';
 
 const pull = (number: number, key: string, extra: Partial<Pull> = {}): Pull =>
@@ -47,5 +47,11 @@ describe('mergeable', () => {
 		const split = mergeable([pull(1, 'thumbs'), pull(2, 'held'), pull(3, 'conflict'), pull(4, 'waiting')]);
 		expect(split.merge.map((p) => p.number)).toEqual([1, 4]);
 		expect(split.skip.map((p) => p.number)).toEqual([2, 3]);
+	});
+});
+
+describe('until', () => {
+	it('reads seconds, then minutes, then hours', () => {
+		expect([0, 42, 60, 3436, 3600, 3900].map(until)).toEqual(['0s', '42s', '1m', '57m', '1h', '1h 5m']);
 	});
 });

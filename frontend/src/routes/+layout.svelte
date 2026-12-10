@@ -105,7 +105,7 @@
 	<a href="#main-content" onclick={skipNavigation} class="fixed left-2 top-2 z-50 rounded-lg bg-surface px-3 py-2 text-sm font-semibold text-ink not-focus:sr-only">
 		Skip to main content
 	</a>
-	<header bind:offsetHeight={null, reserveStickyHeader} class="sticky top-0 z-40 flex min-h-14 flex-wrap items-center gap-2 border-b border-line bg-top-bar px-3 py-2 sm:gap-3 sm:px-5">
+	<header bind:offsetHeight={null, reserveStickyHeader} class="sticky top-0 z-40 flex min-h-14 flex-wrap items-center gap-2 border-b border-line bg-top-bar px-3 pt-2 pb-3 sm:gap-3 sm:px-5 sm:py-2.5">
 		{#if signedIn && inConsole}
 			<button class="nav-item top-bar-control size-9 md:hidden" aria-label="Open navigation" onclick={openDrawer}>
 				<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
@@ -113,8 +113,8 @@
 		{/if}
 		<a href="/" class="top-bar-control shrink-0 rounded-lg" aria-label="prherd home"><Logo /></a>
 		<details bind:this={instanceMenu} class="relative">
-			<summary class="nav-item top-bar-control max-w-44 cursor-pointer gap-1.5 px-2.5" aria-label="Switch instance">
-				<span class="max-w-28 truncate">{page.url.hostname}</span>
+			<summary class="nav-item top-bar-control cursor-pointer gap-1.5 whitespace-nowrap px-2.5" aria-label="Switch instance">
+				<span class="max-w-20 truncate sm:max-w-28">{page.url.hostname}</span>
 				{#if build.version}<span class="hidden font-mono text-xs lg:inline">v{build.version}</span>{/if}
 				<span aria-hidden="true">▾</span>
 			</summary>
@@ -133,17 +133,17 @@
 		</details>
 		<div class="ml-auto flex items-center gap-2">
 			{#if signedIn && inConsole}
-				<a href="/help" class="nav-item top-bar-control px-2.5" aria-label="Help">Help</a>
+				<a href="/help" class="nav-item top-bar-control px-2.5 max-sm:hidden" aria-label="Help">Help</a>
 			{/if}
 			<UserMenu loggedIn={Boolean(auth?.required && auth.ok)} {logout} />
 		</div>
 		{#if inConsole}
 			<div aria-label="Merge posture" role="status" class="posture">
 				{#if auth}
-					<span>Sign-in token {auth.required ? 'required' : 'off'}</span>
+					<span><span class="max-sm:hidden">Sign-in token</span><span class="sm:hidden">Token</span> {auth.required ? 'required' : 'off'}</span>
 					{#if snap}
 						<span class:warning={snap.settings.mode === 'admin'}>
-							{snap.modes.find((m) => m.value === snap.settings.mode)?.label ?? 'Queue'} mode{snap.settings.mode === 'admin' ? ' · merges bypass branch protection' : ''}
+							{snap.modes.find((m) => m.value === snap.settings.mode)?.label ?? 'Queue'} mode{#if snap.settings.mode === 'admin'}<span class="max-sm:hidden"> · merges bypass branch protection</span>{/if}
 						</span>
 						<span class:warning={!snap.settings.auto_merge}>Auto-merge {snap.settings.auto_merge ? 'on' : 'off'}</span>
 					{/if}
@@ -215,6 +215,7 @@
 		flex-wrap: wrap;
 		gap: .15rem .65rem;
 		width: fit-content;
+		margin-top: .125rem;
 		max-width: 100%;
 		border: 1px solid color-mix(in srgb, var(--color-on-bar) 30%, transparent);
 		border-radius: .5rem;

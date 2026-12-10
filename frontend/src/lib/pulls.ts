@@ -40,3 +40,11 @@ export const toneColor: Record<string, string> = {
 	none: 'var(--color-state-stopped)',
 	acc: 'var(--color-accent)'
 };
+
+/** Time until the next poll, short: 42s, 57m, 1h 5m. */
+export function until(seconds: number): string {
+	if (seconds < 60) return `${Math.max(0, Math.round(seconds))}s`;
+	const minutes = Math.round(seconds / 60);
+	if (minutes < 60) return `${minutes}m`;
+	return minutes % 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes / 60}h`;
+}

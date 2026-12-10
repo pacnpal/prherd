@@ -5,7 +5,7 @@
 	import { ACTIONS, run } from '#lib/actions.js';
 	import { errorMessage, pollNow, saveSettings } from '#lib/api.js';
 	import { live, refresh } from '#lib/live.svelte.js';
-	import { count, grouped } from '#lib/pulls.js';
+	import { count, grouped, until } from '#lib/pulls.js';
 	import { flashToast } from '#lib/toast.svelte.js';
 	import MergeDialog from '#lib/components/MergeDialog.svelte';
 	import VerdictPill from '#lib/components/VerdictPill.svelte';
@@ -107,7 +107,7 @@
 					<svg class="size-4" class:animate-spin={polling} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
 						<path d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" />
 					</svg>
-					Poll now{#if snap.next_poll_in !== null}<span class="font-mono text-xs text-ink-dim tabular-nums">{snap.next_poll_in}s</span>{/if}
+					Poll now{#if snap.next_poll_in !== null}<span class="font-mono text-xs text-ink-dim tabular-nums">{until(snap.next_poll_in)}</span>{/if}
 				</button>
 				<a
 					href="/repos"
@@ -171,11 +171,11 @@
 				<input
 					type="search"
 					bind:value={query}
-					placeholder="Search number, title, branch or author"
+					placeholder="Search #, title, branch or author"
 					aria-label="Search pull requests"
-					class="min-w-0 flex-1 rounded-lg border border-line bg-surface px-3 py-2 text-sm placeholder:text-ink-dim"
+					class="w-full min-w-0 rounded-lg border border-line bg-surface px-3 py-2 text-sm placeholder:text-ink-dim sm:w-0 sm:flex-1"
 				/>
-				<select aria-label="Repository" value={repoFilter} onchange={(e) => setParam('repo', e.currentTarget.value)} class="rounded-lg border border-line bg-surface px-2 py-2 text-sm">
+				<select aria-label="Repository" value={repoFilter} onchange={(e) => setParam('repo', e.currentTarget.value)} class="w-full rounded-lg border border-line bg-surface px-2 py-2 text-sm sm:w-auto">
 					<option value="">All repositories</option>
 					{#each activeRepos as repo (repo.id)}<option value={repo.id}>{repo.name}</option>{/each}
 				</select>
