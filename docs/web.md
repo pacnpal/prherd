@@ -60,8 +60,10 @@ All of the window's features are here, in a browser's form:
 - A page for each pull request, with its status, merge readiness checks and timeline.
 - Merge now, Request review, Don't merge, Allow merge, Update branch and Copy link, on one pull request or a
   selection. Merge now confirms first and merges only the head commit you saw.
-- Repositories: add, remove and undo it, reorder, set inactive or active, Refresh (poll now without merging).
+- Repositories: add, picked from each account's repos or typed, remove and undo it, reorder, set inactive or
+  active, Refresh (poll now without merging).
 - Merging: Auto-merge, the Queue, Force and Admin modes, and the polling interval.
+- A countdown to the next poll, in the top bar and on Poll now. Each browser can turn it off, under Merging.
 - Activity, the log, with a filter by kind.
 - Notifications, shown by the browser for a merge, a new conflict, a failed lookup or Codex clearing a pull
   request. Each browser picks which ones it wants. Browsers only show notifications on https or localhost.

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { grouped, matches, mergeable, until } from './pulls';
+import { grouped, matches, mergeable, nextPoll, until } from './pulls';
 import type { Pull, State } from './types';
 
 const pull = (number: number, key: string, extra: Partial<Pull> = {}): Pull =>
@@ -51,7 +51,17 @@ describe('mergeable', () => {
 });
 
 describe('until', () => {
-	it('reads seconds, then minutes, then hours', () => {
-		expect([0, 42, 60, 3436, 3600, 3900].map(until)).toEqual(['0s', '42s', '1m', '57m', '1h', '1h 5m']);
+	it('reads seconds up to two minutes, then minutes rounded up, then hours', () => {
+		expect([0, 42, 119, 120, 3436, 3600, 3900].map(until)).toEqual(['0s', '42s', '119s', '2m', '58m', '1h', '1h 5m']);
+	});
+});
+
+describe('nextPoll', () => {
+	const repo = (active: boolean) => ({ active }) as State['repos'][number];
+	it('counts down from the snapshot, says when a poll runs, and is nothing with nothing to poll', () => {
+		expect(nextPoll({ repos: [repo(true)], next_poll_in: 42 }, 2.4)).toBe(39.6);
+		expect(nextPoll({ repos: [repo(true)], next_poll_in: 1 }, 5)).toBe(0);
+		expect(nextPoll({ repos: [repo(true)], next_poll_in: null }, 0)).toBe('polling');
+		expect(nextPoll({ repos: [repo(false)], next_poll_in: 42 }, 0)).toBeNull();
 	});
 });

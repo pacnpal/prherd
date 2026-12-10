@@ -6,9 +6,10 @@
 	import { getAuthStatus } from '#lib/api.js';
 	import { clearToken } from '#lib/auth.js';
 	import { build } from '#lib/build.svelte.js';
+	import { countdown, tick } from '#lib/countdown.svelte.js';
 	import { follow, live } from '#lib/live.svelte.js';
 	import { deliver } from '#lib/notify.svelte.js';
-	import { count } from '#lib/pulls.js';
+	import { count, nextPoll, until } from '#lib/pulls.js';
 	import type { AuthStatus } from '#lib/types.js';
 	import favicon from '#lib/assets/favicon.svg';
 	import HealthDot from '#lib/components/HealthDot.svelte';
@@ -59,6 +60,10 @@
 	});
 
 	const snap = $derived(live.state);
+	$effect(() => {
+		if (signedIn && inConsole && countdown.shown) return tick();
+	});
+	const next = $derived(snap && countdown.shown ? nextPoll(snap, (countdown.now - live.at) / 1000) : null);
 	$effect(() => {
 		if (snap) deliver(snap.notices);
 	});
@@ -151,6 +156,10 @@
 							{snap.modes.find((m) => m.value === snap.settings.mode)?.label ?? 'Queue'} mode{#if snap.settings.mode === 'admin'}<span class="max-sm:hidden"> · merges bypass branch protection</span>{/if}
 						</span>
 						<span class:warning={!snap.settings.auto_merge}>Auto-merge {snap.settings.auto_merge ? 'on' : 'off'}</span>
+						{#if next !== null}
+							<!-- Ticks every second: kept out of the posture's announcements, or a screen reader reads it all each time. -->
+							<span aria-live="off" class="tabular-nums">{next === 'polling' ? 'Polling…' : `Next poll in ${until(next)}`}</span>
+						{/if}
 					{/if}
 				{:else}
 					<span>Posture unavailable</span>
