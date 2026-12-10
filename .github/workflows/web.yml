@@ -1,15 +1,13 @@
 name: Web
 
-# The web version's tests on each pull request that touches it: the backend with pytest, the frontend with
-# svelte-check, vitest and a production build. The backend runs prherd.py, so a change there runs these too.
+# The web version's tests: the backend with pytest, the frontend with svelte-check, vitest and a production
+# build. They run on every pull request, whatever it touches, so the checks always exist for a merge (or a
+# Renovate automerge) to wait on, and on each push to main.
 
 on:
   pull_request:
-    paths:
-      - 'prherd.py'
-      - 'backend/**'
-      - 'frontend/**'
-      - '.github/workflows/web.yml'
+  push:
+    branches: [main]
 
 concurrency:
   group: web-${{ github.ref }}

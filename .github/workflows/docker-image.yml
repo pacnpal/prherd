@@ -1,11 +1,13 @@
 name: Docker Image
 
-# Builds the web version's image for linux/amd64 and linux/arm64 and pushes it to GHCR
-# (ghcr.io/pacnpal/prherd), stamped with its version.
+# Lints the Dockerfile, then builds the web version's image for linux/amd64 and linux/arm64 and pushes it to
+# GHCR (ghcr.io/pacnpal/prherd), stamped with its version.
 #
 # A release's image comes only from the Release workflow, which calls this one with the version it tags: never
-# on a push, a tag or a merge. That run tags X.Y.Z, X.Y, X (from 1.0 on) and latest, or beta for a prerelease.
-# With publish off (Release's dry run) it builds both architectures and pushes nothing.
+# on a push, a tag or a merge. That run tags X.Y.Z, and moves X.Y, X (from 1.0 on) and latest, or beta for a
+# prerelease, only when this is the newest release in that line. A backport (1.2.4 after 1.3.0) gets its own
+# tag and leaves the others alone. With publish off (Release's dry run) it builds both architectures and pushes
+# nothing; its summary still shows the tags a real release would get.
 #
 # Run by hand (Actions -> Docker Image -> Run workflow), it builds whatever branch it's run on as a dev or beta
 # image, tagged <channel>-<version> and <channel>-<version>-sha-<commit>. Those never touch a release's tags.
@@ -39,11 +41,35 @@ permissions:
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
+  # Full SemVer, X.Y.Z with an optional -prerelease, by the official grammar: 1.2.3-01, 1.2.3.4 and 1.2.3foo
+  # are refused. The same pattern is in release.yml.
+  SEMVER_RE: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
 
 jobs:
+  lint:
+    name: Lint the Dockerfile
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Hadolint
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: error
+          ignore: DL3008,DL3013
+
   image:
     name: ${{ (inputs.channel || inputs.publish) && 'Build and push image' || 'Build image (dry run)' }}
+    needs: lint
     runs-on: ubuntu-latest
+    # Hand-run builds go one at a time per channel, and never cancel each other: dev-1.3.0 and dev-1.3.1 are
+    # different tags. A release's run is already one at a time (release.yml), so it gets a group of its own.
+    concurrency:
+      group: docker-image-${{ inputs.channel || github.run_id }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -59,12 +85,69 @@ jobs:
           CHANNEL: ${{ inputs.channel }}
         run: |-
           version="${VERSION#v}"
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          if ! printf '%s' "$version" | grep -Eq "$SEMVER_RE"; then
             echo "::error::'$version' isn't a version like 1.2.0 or 1.3.0-rc.1"; exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           # A hand-run build's tags carry its channel; a release's don't.
           if [ -n "$CHANNEL" ]; then echo "prefix=$CHANNEL-" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Newest release in each line
+        id: newest
+        # Called by Release, there's no channel. (github.event_name is Release's own, workflow_dispatch.)
+        if: ${{ !inputs.channel }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |-
+          # latest, beta, X.Y and X only ever move forward. Each moves only when this version is the highest
+          # SemVer among the published releases it competes with: latest among stable releases, beta among
+          # prereleases, X.Y and X among the stable releases that start with them. Release order doesn't decide
+          # it, so a backport cut after a newer release leaves them where they are.
+          releases=$(mktemp)
+          page=1
+          while :; do
+            resp=$(curl -sfS -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/releases?per_page=100&page=$page")
+            printf '%s' "$resp" | jq -r '.[] | select(.draft == false) | "\(.tag_name) \(.prerelease)"' >> "$releases"
+            [ "$(printf '%s' "$resp" | jq length)" -lt 100 ] && break
+            page=$((page + 1))
+          done
+          # The list can lag a release published seconds ago, and a dry run has none, so count this one in.
+          echo "v$VERSION $PRERELEASE" >> "$releases"
+          # Only SemVer tags compete, so a stray tag like docs-2026 can't hold a line back forever.
+          stable=$(awk '$2 == "false" { sub(/^v/, "", $1); print $1 }' "$releases" | grep -E "$SEMVER_RE" || true)
+          pre=$(awk '$2 == "true" { sub(/^v/, "", $1); print $1 }' "$releases" | grep -E "$SEMVER_RE" || true)
+          major=${VERSION%%.*}
+          rest=${VERSION#*.}; minor=${rest%%.*}
+          # SemVer precedence, which sort -V gets wrong: it puts 1.0.0-alpha.1 above 1.0.0-alpha.beta.
+          cat > "$RUNNER_TEMP/semver_max.py" <<'PY'
+          import sys
+
+          def key(v):
+              core, _, pre = v.partition("-")
+              core_key = tuple(int(x) for x in core.split("."))
+              if not pre:
+                  return (core_key, (1, ()))
+              return (core_key, (0, tuple((0, int(i), "") if i.isdigit() else (1, 0, i) for i in pre.split("."))))
+
+          versions = [line.strip() for line in sys.stdin if line.strip()]
+          print(max(versions, key=key) if versions else "")
+          PY
+          newest() {
+            if [ -n "$1" ] && [ "$(printf '%s\n' "$1" | python3 "$RUNNER_TEMP/semver_max.py")" = "$VERSION" ]; then
+              echo true
+            else
+              echo false
+            fi
+          }
+          {
+            echo "latest=$(newest "$stable")"
+            echo "beta=$(newest "$pre")"
+            echo "minor=$(newest "$(printf '%s\n' "$stable" | grep -E "^$major\.$minor\." || true)")"
+            echo "major=$(newest "$(printf '%s\n' "$stable" | grep -E "^$major\." || true)")"
+          } | tee -a "$GITHUB_OUTPUT"
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -89,21 +172,17 @@ jobs:
       - name: Tags and labels
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        env:
-          # Called by Release, there's no channel. (github.event_name is Release's own, workflow_dispatch.)
-          RELEASE: ${{ !inputs.channel }}
         with:
           images: ${{ env.IMAGE }}
           flavor: |
             latest=false
-          # ponytail: latest, X.Y and X move on every release, so a backport release would move them back.
-          # Gate them on "newest in its channel" (mcpelevator's docker-image.yml) if prherd ever ships backports.
+          # The step above only runs for a release, so a hand-run build never enables these.
           tags: |
             type=raw,value=${{ steps.v.outputs.prefix }}${{ steps.v.outputs.version }}
-            type=semver,pattern={{major}}.{{minor}},value=v${{ steps.v.outputs.version }},enable=${{ env.RELEASE == 'true' && !inputs.prerelease }}
-            type=semver,pattern={{major}},value=v${{ steps.v.outputs.version }},enable=${{ env.RELEASE == 'true' && !inputs.prerelease && !startsWith(steps.v.outputs.version, '0.') }}
-            type=raw,value=latest,enable=${{ env.RELEASE == 'true' && !inputs.prerelease }}
-            type=raw,value=beta,enable=${{ env.RELEASE == 'true' && inputs.prerelease }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ steps.v.outputs.version }},enable=${{ steps.newest.outputs.minor == 'true' }}
+            type=semver,pattern={{major}},value=v${{ steps.v.outputs.version }},enable=${{ steps.newest.outputs.major == 'true' && !startsWith(steps.v.outputs.version, '0.') }}
+            type=raw,value=latest,enable=${{ !inputs.prerelease && steps.newest.outputs.latest == 'true' }}
+            type=raw,value=beta,enable=${{ inputs.prerelease && steps.newest.outputs.beta == 'true' }}
             type=sha,prefix=${{ steps.v.outputs.prefix && format('{0}{1}-sha-', steps.v.outputs.prefix, steps.v.outputs.version) || 'sha-' }},format=short
           labels: |
             org.opencontainers.image.title=prherd
@@ -120,8 +199,15 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: APP_VERSION=${{ steps.v.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # GitHub's cache is fast but evicted after about a week. The :buildcache tag on GHCR keeps, so a
+          # release after a quiet week still skips rebuilding the arm64 layers under QEMU. A dry run reads it but
+          # never writes it, since it pushes nothing.
+          cache-from: |
+            type=gha
+            type=registry,ref=${{ env.IMAGE }}:buildcache
+          cache-to: |
+            type=gha,mode=max
+            ${{ (inputs.channel || inputs.publish) && format('type=registry,ref={0}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true', env.IMAGE) || '' }}
           provenance: true
           sbom: true
 
