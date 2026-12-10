@@ -219,6 +219,18 @@ def test_merge_now_stops_when_its_repo_moves_to_another_account(client, github, 
     assert asked == [True, False]
 
 
+def test_undo_puts_a_repo_back_as_it_was_in_one_request(client, github, monkeypatch):
+    github.users["other-token"] = ("hubot", {"o/a": "pull"})
+    client.post("/api/accounts/token", json={"host": "github.com", "token": "other-token"})
+    woken = []
+    monkeypatch.setattr(client.app.state.watcher, "poll_now", lambda: woken.append(1))
+    row = client.post("/api/repos", json={"target": "github.com/o/a", "account": "hubot", "active": False}).json()
+    assert (row["account"], row["active"], row["can_merge"]) == ("hubot", False, False)
+    assert not woken  # an inactive repo isn't polled, so nothing merges before it's switched on
+    repo = client.get("/api/state").json()["repos"][0]
+    assert (repo["account"], repo["active"]) == ("hubot", False)
+
+
 def test_merge_mode_follows_auto_merge(client):
     watcher = client.app.state.watcher
     client.patch("/api/settings", json={"mode": "force"})

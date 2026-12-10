@@ -96,8 +96,9 @@ export const getLog = (after = 0) => request<LogLine[]>(`/log?after=${after}`);
 export const saveSettings = (changes: Partial<Settings>) => send<Settings>('PATCH', '/settings', changes);
 export const pollNow = () => send<{ ok: boolean }>('POST', '/poll');
 
-export const addRepo = (target: string) =>
-	send<Pick<Repo, 'id' | 'name' | 'active' | 'account'> & { can_merge: boolean }>('POST', '/repos', { target });
+/** Watch a repo. account and active set it up in one step, as Undo puts a removed one back. */
+export const addRepo = (target: string, settings: { account?: string; active?: boolean } = {}) =>
+	send<Pick<Repo, 'id' | 'name' | 'active' | 'account'> & { can_merge: boolean }>('POST', '/repos', { target, ...settings });
 export const setRepoActive = (id: string, active: boolean) => send<RepoChange>('PATCH', `/repos/${id}`, { active });
 export const setRepoAccount = (id: string, account: string) => send<RepoChange>('PATCH', `/repos/${id}`, { account });
 export const refreshRepo = (id: string) => send('POST', `/repos/${id}/refresh`);

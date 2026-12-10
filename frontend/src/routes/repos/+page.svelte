@@ -92,9 +92,14 @@
 		const { repo, at } = removed;
 		removed = null;
 		await change(async () => {
-			const row = await addRepo(repo.id);
-			if (row.account !== repo.account) await setRepoAccount(repo.id, repo.account);
-			if (!repo.active) await setRepoActive(repo.id, false);
+			// Back as it was, account and all, in one request: a poll in between could merge as the wrong account.
+			try {
+				await addRepo(repo.id, { account: repo.account, active: repo.active });
+			} catch (err) {
+				// Its account was disconnected since: back, but inactive until one is picked.
+				await addRepo(repo.id, { active: false });
+				flashToast(`${repo.name} is back, inactive: ${errorMessage(err)} Pick an account and switch it on.`);
+			}
 			const ids = repos.map((r) => r.id).filter((id) => id !== repo.id);
 			ids.splice(at, 0, repo.id);
 			await orderRepos(ids);

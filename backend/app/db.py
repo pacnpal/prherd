@@ -92,12 +92,13 @@ def repos(s: Session) -> list[Repo]:
     return list(s.exec(select(Repo).order_by(Repo.position)))
 
 
-def add_repo(s: Session, repo_id: str, account: str = "") -> Repo:
-    """Watch repo_id as account, at the end of the list. One already there is set active again."""
+def add_repo(s: Session, repo_id: str, account: str = "", active: bool = True) -> Repo:
+    """Watch repo_id as account, at the end of the list, or list it inactive. One already there is updated, in
+    one commit, so no poll sees it half set up."""
     row = s.get(Repo, repo_id)
     if row is None:
         row = Repo(id=repo_id, position=max((r.position for r in repos(s)), default=-1) + 1)
-    row.active, row.account = True, account
+    row.active, row.account = active, account
     s.add(row)
     s.commit()
     s.refresh(row)

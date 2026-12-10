@@ -107,6 +107,7 @@ def poll_now(request: Request) -> dict:
 class NewRepo(BaseModel):
     target: str = Field(min_length=1, max_length=500)
     account: str | None = None  # a login, "" for the default sign-in, or None to pick the one that can merge
+    active: bool = True  # False lists it without polling it, as Undo does for a repo that was inactive
 
 
 def locate(s: Session, target: str, account: str | None = None) -> tuple[str, str, bool]:
@@ -135,8 +136,9 @@ def locate(s: Session, target: str, account: str | None = None) -> tuple[str, st
 @router.post("/repos")
 def add_repo(body: NewRepo, request: Request, s: Session = Depends(db.get_session)) -> dict:
     repo_id, account, can_merge = locate(s, body.target, body.account)
-    row = db.add_repo(s, repo_id, account)
-    state(request).watcher.poll_now()
+    row = db.add_repo(s, repo_id, account, body.active)
+    if row.active:
+        state(request).watcher.poll_now()
     return {"id": row.id, "name": prherd.short(row.id), "active": row.active, "account": row.account,
             "can_merge": can_merge}
 
