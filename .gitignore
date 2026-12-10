@@ -1,3 +1,10 @@
 __pycache__/
 build/
 dist/
+# Web version (backend/, frontend/)
+.venv/
+node_modules/
+frontend/.svelte-kit/
+frontend/build/
+backend/data/
+.pytest_cache/

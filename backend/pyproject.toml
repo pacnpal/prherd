@@ -1,0 +1,27 @@
+[project]
+name = "prherd-web"
+# Source metadata only. The published image takes its version from the release tag through
+# PRHERD_VERSION (see the Dockerfile and .github/workflows/docker-image.yml).
+version = "0.0.0-dev"
+description = "prherd in a container: watch repos' open PRs and squash-merge each one Codex has cleared, from a browser."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "sqlmodel>=0.0.22",
+    "pydantic-settings>=2.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    # starlette.testclient prefers httpx2, as in mcpelevator.
+    "httpx2>=2.7",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

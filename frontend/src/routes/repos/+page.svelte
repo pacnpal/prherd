@@ -1,0 +1,143 @@
+<script lang="ts">
+	import { addRepo, errorMessage, orderRepos, removeRepo, setRepoActive } from '#lib/api.js';
+	import { live, refresh } from '#lib/live.svelte.js';
+	import { flashToast } from '#lib/toast.svelte.js';
+	import type { Repo, RepoStatus } from '#lib/types.js';
+
+	const repos = $derived(live.state?.repos ?? []);
+	const watched = $derived(repos.filter((r) => r.active));
+	const inactive = $derived(repos.filter((r) => !r.active));
+	let target = $state('');
+	let adding = $state(false);
+	let error = $state<string | null>(null);
+	let removed = $state<{ repo: Repo; at: number } | null>(null);
+
+	async function add(event: SubmitEvent) {
+		event.preventDefault();
+		if (!target.trim() || adding) return;
+		adding = true;
+		error = null;
+		try {
+			const row = await addRepo(target.trim());
+			flashToast(`Watching ${row.name}. Its first poll starts now.`, 'info');
+			target = '';
+			await refresh();
+		} catch (err) {
+			error = errorMessage(err);
+		} finally {
+			adding = false;
+		}
+	}
+
+	async function change(fn: () => Promise<unknown>) {
+		try {
+			await fn();
+		} catch (err) {
+			flashToast(errorMessage(err));
+		}
+		await refresh();
+	}
+
+	/** Move a repo within its own group, watched or inactive, as the window does. */
+	function move(repo: Repo, by: number) {
+		const group = repo.active ? watched : inactive;
+		const i = group.findIndex((r) => r.id === repo.id);
+		const j = Math.min(Math.max(i + by, 0), group.length - 1);
+		if (i === j) return;
+		const ids = group.map((r) => r.id);
+		ids.splice(j, 0, ...ids.splice(i, 1));
+		const others = repos.filter((r) => r.active !== repo.active).map((r) => r.id);
+		void change(() => orderRepos(repo.active ? [...ids, ...others] : [...others, ...ids]));
+	}
+
+	async function remove(repo: Repo) {
+		removed = { repo, at: repos.findIndex((r) => r.id === repo.id) };
+		await change(() => removeRepo(repo.id));
+	}
+
+	async function undo() {
+		if (!removed) return;
+		const { repo, at } = removed;
+		removed = null;
+		await change(async () => {
+			await addRepo(repo.id);
+			if (!repo.active) await setRepoActive(repo.id, false);
+			const ids = repos.map((r) => r.id).filter((id) => id !== repo.id);
+			ids.splice(at, 0, repo.id);
+			await orderRepos(ids);
+		});
+	}
+
+	const STATUS: Record<RepoStatus, { label: string; color: string }> = {
+		ok: { label: 'Watching', color: 'var(--color-state-running)' },
+		attention: { label: 'Needs attention', color: 'var(--color-state-unhealthy)' },
+		failed: { label: 'Last poll failed', color: 'var(--color-state-failed)' },
+		waiting: { label: 'First poll pending', color: 'var(--color-state-starting)' },
+		paused: { label: 'Inactive', color: 'var(--color-state-stopped)' }
+	};
+	const small = 'rounded-lg border border-line px-2 py-1 text-xs disabled:opacity-40';
+</script>
+
+<svelte:head><title>Repositories · prherd</title></svelte:head>
+
+<section class="flex flex-col gap-6">
+	<header class="space-y-1">
+		<h1 class="text-2xl font-semibold tracking-tight text-ink">Repositories</h1>
+		<p class="text-sm text-ink-muted">
+			{watched.length} watched · {inactive.length} inactive. An inactive repository stays listed but isn't polled, merged or counted.
+		</p>
+	</header>
+
+	<form onsubmit={add} class="flex flex-col gap-3 rounded-[var(--radius-card)] border border-line bg-surface p-5">
+		<label for="repo-target" class="text-xs font-medium text-ink-muted">Add a repository</label>
+		<div class="flex flex-wrap gap-2">
+			<input id="repo-target" bind:value={target} placeholder="owner/repo or https://github.com/owner/repo" autocomplete="off" spellcheck="false"
+				class="min-w-0 flex-1 rounded-lg border border-line bg-surface-2 px-3 py-2 font-mono text-sm placeholder:text-ink-dim" />
+			<button type="submit" disabled={!target.trim() || adding} aria-busy={adding}
+				class="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-ink transition active:translate-y-px hover:bg-accent-strong disabled:cursor-not-allowed disabled:opacity-50">
+				{adding ? 'Adding…' : 'Add'}
+			</button>
+		</div>
+		{#if error}<p role="alert" class="text-xs text-state-failed">{error}</p>{/if}
+		<p class="text-xs text-ink-muted">GitHub Enterprise works too: give the full URL. The account you sign in with needs write, maintain or admin access to merge.</p>
+	</form>
+
+	{#if removed}
+		<div class="flex items-center gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-sm">
+			<span class="mr-auto">Removed {removed.repo.name}.</span>
+			<button type="button" onclick={undo} class="rounded-lg border border-line px-3 py-1.5">Undo</button>
+		</div>
+	{/if}
+
+	{#each [{ label: 'Watched', list: watched }, { label: 'Inactive', list: inactive }] as group (group.label)}
+		{#if group.list.length}
+			<section aria-label={group.label} class="flex flex-col gap-2">
+				<h2 class="text-sm font-semibold text-ink-muted">{group.label}</h2>
+				<ul class="divide-y divide-line rounded-xl border border-line bg-surface">
+					{#each group.list as repo, i (repo.id)}
+						{@const status = STATUS[repo.status]}
+						<li class="flex flex-wrap items-center gap-3 px-4 py-3">
+							<div class="min-w-0 flex-1">
+								<a href="/?repo={encodeURIComponent(repo.id)}" class="font-mono text-sm font-semibold text-ink hover:text-accent">{repo.name}</a>
+								<p class="mt-0.5 flex items-center gap-1.5 text-xs" style="color: {status.color};">
+									<span class="size-1.5 rounded-full" style="background-color: {status.color};"></span>
+									{status.label}{#if repo.active} · {repo.open} open{/if}
+								</p>
+							</div>
+							<div class="flex items-center gap-1">
+								<button type="button" class={small} disabled={i === 0} aria-label="Move {repo.name} up" onclick={() => move(repo, -1)}>↑</button>
+								<button type="button" class={small} disabled={i === group.list.length - 1} aria-label="Move {repo.name} down" onclick={() => move(repo, 1)}>↓</button>
+							</div>
+							<button type="button" role="switch" aria-checked={repo.active} aria-label="Watch {repo.name}"
+								onclick={() => change(() => setRepoActive(repo.id, !repo.active))}
+								class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition {repo.active ? 'bg-accent' : 'bg-line-strong'}">
+								<span class="switch-thumb inline-block size-4 rounded-full transition {repo.active ? 'translate-x-[18px]' : 'translate-x-0.5'}"></span>
+							</button>
+							<button type="button" class="rounded-lg border border-line px-3 py-1.5 text-sm" onclick={() => remove(repo)}>Remove</button>
+						</li>
+					{/each}
+				</ul>
+			</section>
+		{/if}
+	{/each}
+</section>

@@ -1,0 +1,125 @@
+"""SQLite, the source of truth for what to watch and how. The watcher reads it every pass, so a change made
+through the API takes effect on the next poll without restarting anything."""
+
+from __future__ import annotations
+
+import functools
+import json
+import time
+from typing import Any
+
+from sqlalchemy import Engine
+from sqlmodel import Field, Session, SQLModel, create_engine, select
+
+from app.config import get_settings
+
+MODES = ("", "force", "admin")  # prherd.MODES' values: Queue, Force, Admin
+DEFAULTS: dict[str, Any] = {"mode": "", "interval": 60, "auto_merge": True}
+LOG_KEEP = 2000
+
+
+class Repo(SQLModel, table=True):
+    id: str = Field(primary_key=True)  # host/owner/name, as prherd.resolve() names it
+    position: int = 0
+    active: bool = True
+
+
+class Setting(SQLModel, table=True):
+    key: str = Field(primary_key=True)
+    value: str  # JSON
+
+
+class Token(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    name: str
+    token_hash: str = Field(index=True)
+    prefix: str
+    created_at: float = Field(default_factory=time.time)
+
+
+class LogLine(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    at: float = Field(default_factory=time.time)
+    text: str
+    kind: str
+
+
+@functools.lru_cache(maxsize=1)
+def get_engine() -> Engine:
+    path = get_settings().db_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    engine = create_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    return engine
+
+
+def session() -> Session:
+    return Session(get_engine())
+
+
+def get_session():  # FastAPI dependency
+    with session() as s:
+        yield s
+
+
+def settings(s: Session) -> dict[str, Any]:
+    saved = {row.key: json.loads(row.value) for row in s.exec(select(Setting))}
+    return {key: saved.get(key, default) for key, default in DEFAULTS.items()}
+
+
+def save_settings(s: Session, changes: dict[str, Any]) -> None:
+    for key, value in changes.items():
+        row = s.get(Setting, key) or Setting(key=key, value="")
+        row.value = json.dumps(value)
+        s.add(row)
+    s.commit()
+
+
+def repos(s: Session) -> list[Repo]:
+    return list(s.exec(select(Repo).order_by(Repo.position)))
+
+
+def add_repo(s: Session, repo_id: str) -> Repo:
+    """Watch repo_id, at the end of the list. One already there is set active again."""
+    row = s.get(Repo, repo_id)
+    if row is None:
+        row = Repo(id=repo_id, position=max((r.position for r in repos(s)), default=-1) + 1)
+    row.active = True
+    s.add(row)
+    s.commit()
+    s.refresh(row)
+    return row
+
+
+def reorder(s: Session, order: list[str]) -> None:
+    """Put the repos in order: those named first, as named, then any it left out, as they were."""
+    rows = repos(s)
+    rank = {repo_id: i for i, repo_id in enumerate(order)}
+    for i, row in enumerate(sorted(rows, key=lambda r: (rank.get(r.id, len(rank)), r.position))):
+        row.position = i
+        s.add(row)
+    s.commit()
+
+
+def is_active(repo_id: str) -> bool:
+    with session() as s:
+        row = s.get(Repo, repo_id)
+        return bool(row and row.active)
+
+
+def append_log(text: str, kind: str) -> LogLine:
+    with session() as s:
+        line = LogLine(text=text, kind=kind)
+        s.add(line)
+        s.commit()
+        s.refresh(line)
+        if line.id and line.id % 100 == 0:  # trim now and then, not on every line
+            for old in s.exec(select(LogLine).where(LogLine.id <= line.id - LOG_KEEP)):
+                s.delete(old)
+            s.commit()
+        return line
+
+
+def log_lines(s: Session, after: int = 0, limit: int = 500) -> list[LogLine]:
+    rows = s.exec(select(LogLine).where(LogLine.id > after).order_by(LogLine.id.desc()).limit(limit))
+    return list(rows)
