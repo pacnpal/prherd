@@ -6,8 +6,10 @@ import type { State } from './types';
 
 export const POLL_MS = 3000;
 
-export const live = $state<{ state: State | null; error: string | null; loaded: boolean }>({
+/** at: when state arrived (Date.now()), which its next_poll_in counts from. */
+export const live = $state<{ state: State | null; at: number; error: string | null; loaded: boolean }>({
 	state: null,
+	at: 0,
 	error: null,
 	loaded: false
 });
@@ -15,6 +17,7 @@ export const live = $state<{ state: State | null; error: string | null; loaded: 
 export async function refresh(): Promise<void> {
 	try {
 		live.state = await getState();
+		live.at = Date.now();
 		live.error = null;
 	} catch (err) {
 		live.error = err instanceof Error ? err.message : String(err);

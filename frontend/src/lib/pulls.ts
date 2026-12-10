@@ -42,10 +42,18 @@ export const toneColor: Record<string, string> = {
 	acc: 'var(--color-accent)'
 };
 
-/** Time until the next poll, short: 42s, 57m, 1h 5m. */
+/** Seconds until the next poll, elapsed seconds after state said next_poll_in: 'polling' while one runs, null
+ * with nothing to poll. */
+export function nextPoll(state: Pick<State, 'repos' | 'next_poll_in'>, elapsed: number): number | 'polling' | null {
+	if (!state.repos.some((r) => r.active)) return null;
+	return state.next_poll_in === null ? 'polling' : Math.max(0, state.next_poll_in - elapsed);
+}
+
+/** Time until the next poll, short, as the window has it: seconds up to 2 minutes, then minutes rounded up: 42s,
+ * 119s, 58m, 1h 5m. */
 export function until(seconds: number): string {
-	if (seconds < 60) return `${Math.max(0, Math.round(seconds))}s`;
-	const minutes = Math.round(seconds / 60);
+	if (seconds < 120) return `${Math.max(0, Math.round(seconds))}s`;
+	const minutes = Math.ceil(seconds / 60);
 	if (minutes < 60) return `${minutes}m`;
 	return minutes % 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes / 60}h`;
 }

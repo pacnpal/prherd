@@ -3,6 +3,7 @@
 	import { errorMessage, saveSettings } from '#lib/api.js';
 	import { live, refresh } from '#lib/live.svelte.js';
 	import Switch from '#lib/components/Switch.svelte';
+	import { countdown, setShown } from '#lib/countdown.svelte.js';
 	import type { Settings } from '#lib/types.js';
 
 	// mcpelevator's instance form: edit a draft, then save or discard it from the sticky bar.
@@ -95,4 +96,7 @@
 			{:else if saved}<p role="status" class="text-sm text-ink-muted">Changes saved.</p>{/if}
 		</form>
 	{/if}
+	<div class="rounded-xl border border-line bg-surface p-5" id="countdown">
+		<Switch label="Countdown to the next poll" detail="In the top bar and on Poll now. Saved in this browser only, and applies at once." checked={countdown.shown} onchange={setShown} />
+	</div>
 </section>

@@ -6,13 +6,15 @@
 	import { errorMessage, pollNow, refreshRepo, saveSettings } from '#lib/api.js';
 	import { writeClipboard } from '#lib/clipboard.js';
 	import { live, refresh } from '#lib/live.svelte.js';
-	import { count, grouped, mergeable, until } from '#lib/pulls.js';
+	import { count, grouped, mergeable, nextPoll, until } from '#lib/pulls.js';
+	import { countdown } from '#lib/countdown.svelte.js';
 	import { flashToast } from '#lib/toast.svelte.js';
 	import MergeDialog from '#lib/components/MergeDialog.svelte';
 	import VerdictPill from '#lib/components/VerdictPill.svelte';
 	import type { Pull, RepoStatus } from '#lib/types.js';
 
 	const snap = $derived(live.state);
+	const next = $derived(snap && countdown.shown ? nextPoll(snap, (countdown.now - live.at) / 1000) : null);
 	// The view and repo live in the URL, so a reload or a shared link keeps them.
 	const viewKey = $derived(page.url.searchParams.get('view') ?? 'all');
 	const repoFilter = $derived(page.url.searchParams.get('repo') ?? '');
@@ -152,7 +154,7 @@
 					<svg class="size-4" class:animate-spin={polling} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
 						<path d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" />
 					</svg>
-					Poll now{#if snap.next_poll_in !== null}<span class="font-mono text-xs text-ink-dim tabular-nums">{until(snap.next_poll_in)}</span>{/if}
+					Poll now{#if typeof next === 'number'}<span class="font-mono text-xs text-ink-dim tabular-nums">{until(next)}</span>{/if}
 				</button>
 				<a
 					href="/repos"
