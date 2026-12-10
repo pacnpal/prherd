@@ -37,6 +37,18 @@ Pull requests run only the tests (`.github/workflows/test.yml`).
 | Linux, x64 | `ubuntu-24.04` | `prherd-<version>-linux-x64` as `.tar.gz`, `.deb`, `.rpm`, `.pkg.tar.zst` and `.AppImage` |
 | Linux, ARM | `ubuntu-24.04-arm` | `prherd-<version>-linux-arm64`, the same five |
 | Linux, either | the release job | `install.sh`, with the release's version written in |
+| Docker | `ubuntu-latest`, arm64 by QEMU | the web version's image, `ghcr.io/pacnpal/prherd`, for linux/amd64 and linux/arm64 |
+
+The image is built by `docker-image.yml`, which Release calls once the release is published. It's tagged
+`X.Y.Z`, `X.Y`, `X` (from 1.0 on) and `latest`, or `beta` for a prerelease, then scanned with Trivy. A dry
+run builds both architectures and pushes nothing. It needs no secrets: GHCR takes the workflow's own token.
+
+To try an image without releasing, run Docker Image by hand on a branch and pick dev or beta. It's tagged
+`dev-<version>` (or `beta-<version>`) and never touches a release's tags:
+
+```sh
+gh workflow run docker-image.yml --repo pacnpal/prherd --ref <branch> -f channel=dev -f version=1.3.0
+```
 
 `SHA256SUMS.txt` covers them all.
 

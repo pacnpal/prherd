@@ -16,6 +16,8 @@ name: Release
 #   Linux    x64 and arm64: .tar.gz, .deb, .rpm, .pkg.tar.zst (Arch) and .AppImage, built on
 #            Debian 11's glibc so they run on Debian 11+, Ubuntu 20.04+ and RHEL 9+, plus
 #            install.sh, which picks the right one
+#   Docker   the web version's image for linux/amd64 and linux/arm64, pushed to ghcr.io/pacnpal/prherd as X.Y.Z,
+#            X.Y, X and latest (beta for a prerelease) once the release is published (docker-image.yml)
 #
 # A release that isn't a prerelease then updates prherd's winget package, if the WINGET_TOKEN
 # secret is set (docs/releasing.md).
@@ -357,6 +359,21 @@ jobs:
           args=(--title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --target "$GITHUB_SHA")
           [ "$PRERELEASE" = true ] && args+=(--prerelease)
           gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" "${args[@]}"
+
+  image:
+    name: Web version's image
+    needs: [version, release]
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+      publish: ${{ needs.version.outputs.release == 'true' }}
+      prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
 
   winget:
     name: Update the winget package
