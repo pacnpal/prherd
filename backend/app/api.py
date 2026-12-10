@@ -210,8 +210,7 @@ def available_repos(s: Session = Depends(db.get_session)) -> list[dict]:
             repos, error = [], ""
             with prherd.as_account(name):
                 try:
-                    # ponytail: one page, the 100 pushed to last; page on if anyone misses an older repo
-                    listed = prherd.rest(host, "GET", "user/repos?sort=pushed&direction=desc&per_page=100") or []
+                    listed = prherd.api(host, "user/repos?sort=pushed&direction=desc&per_page=100")  # every page
                 except prherd.GitHubError as e:
                     listed, error = [], str(e)
             for repo in listed:
