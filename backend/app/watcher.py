@@ -113,22 +113,31 @@ class Watcher:
                 return
             with self.lock:
                 self.refused.discard((host, account))
-            self.poll_one(repo, self.merge_mode if merging else lambda: None)
+            self.poll_one(repo, self.merge_mode if merging else lambda: None, account)
 
-    def poll_one(self, repo: str, merge_mode=None) -> None:
+    def poll_one(self, repo: str, merge_mode=None, account: str | None = None) -> None:
+        """Poll repo as account (the prherd.as_account() around this), by default the one it's watched with. If it's set inactive, removed or moved to another
+        account meanwhile, prherd stops before its next comment or merge, and what it saw is dropped: that
+        account may not be the one meant to act there any more."""
         details: dict[int, dict] = {}
+        account = db.account_of(repo) if account is None else account
+
+        def live() -> bool:
+            return db.is_active(repo) and db.account_of(repo) == account
+
         with self.polls:
             with self.lock:
                 self.polling = repo
             try:
-                rows = prherd.poll(repo, self.log, merge_mode or self.merge_mode, details, lambda: db.is_active(repo))
-                self.notice(repo, rows)
+                rows = prherd.poll(repo, self.log, merge_mode or self.merge_mode, details, live)
+                if live():
+                    self.notice(repo, rows)
             except Exception as e:  # a bug must not stop every other repo's polling
                 self.log(f"{repo}: poll crashed ({e!r}); retrying next poll")
                 rows = None
         with self.lock:
             self.polling = None
-            if not db.is_active(repo):  # set inactive or removed while it ran
+            if not live():  # set inactive, removed or given another account while it ran
                 self.snapshots.pop(repo, None)
                 return
             snap = self.snapshots.setdefault(repo, Snapshot())

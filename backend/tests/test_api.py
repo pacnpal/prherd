@@ -183,6 +183,24 @@ def test_polls_notify_as_the_window_does_and_refresh_never_merges(client, monkey
     assert client.post("/api/repos/github.com/o/a/refresh").status_code == 409
 
 
+def test_a_poll_stops_when_its_repo_moves_to_another_account(client, github, monkeypatch):
+    github.users["other-token"] = ("hubot", {"o/a": "pull"})
+    client.post("/api/accounts/token", json={"host": "github.com", "token": "other-token"})
+    client.post("/api/repos", json={"target": "o/a"})
+    watcher = client.app.state.watcher
+    asked = []
+
+    def poll(repo, log, mode, details, live):
+        asked.append(live())
+        client.patch("/api/repos/github.com/o/a", json={"account": "hubot"})  # switched while it runs
+        asked.append(live())  # prherd asks before each comment or merge
+        return [(pr(1), "👍")]
+    monkeypatch.setattr(prherd, "poll", poll)
+    watcher.poll_as("github.com/o/a", "")
+    assert asked == [True, False]
+    assert "github.com/o/a" not in watcher.snapshots and "github.com/o/a" not in watcher.seen
+
+
 def test_merge_mode_follows_auto_merge(client):
     watcher = client.app.state.watcher
     client.patch("/api/settings", json={"mode": "force"})

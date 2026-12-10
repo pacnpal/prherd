@@ -13,10 +13,9 @@ if [ "$(id -u)" = 0 ]; then
     uid=${PUID:-10001}
     gid=${PGID:-10001}
     mkdir -p "$data/config"
-    # Only walk the tree when the top is someone else's: a restart stays fast.
-    if [ "$(stat -c %u:%g "$data")" != "$uid:$gid" ]; then
-        chown -R "$uid:$gid" "$data"
-    fi
+    # Give the user anything that isn't theirs: a fresh volume, a bind mount, config/ just made
+    # above, or a file a root `docker exec` left. /data is small, so the walk is quick.
+    find "$data" \( ! -uid "$uid" -o ! -gid "$gid" \) -exec chown -h "$uid:$gid" {} +
     chmod 0700 "$data" "$data/config"
     exec setpriv --reuid="$uid" --regid="$gid" --clear-groups "$0" "$@"
 fi
