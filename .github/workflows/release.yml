@@ -16,8 +16,9 @@ name: Release
 #   Linux    x64 and arm64: .tar.gz, .deb, .rpm, .pkg.tar.zst (Arch) and .AppImage, built on
 #            Debian 11's glibc so they run on Debian 11+, Ubuntu 20.04+ and RHEL 9+, plus
 #            install.sh, which picks the right one
-#   Docker   the web version's image for linux/amd64 and linux/arm64, pushed to ghcr.io/pacnpal/prherd as X.Y.Z,
-#            X.Y, X and latest (beta for a prerelease) once the release is published (docker-image.yml)
+#   Docker   the web version's image for linux/amd64 and linux/arm64, pushed to ghcr.io/pacnpal/prherd as X.Y.Z
+#            once the release is published (docker-image.yml). X.Y, X and latest (beta for a prerelease)
+#            move only when it's the newest release in that line.
 #
 # A release that isn't a prerelease then updates prherd's winget package, if the WINGET_TOKEN
 # secret is set (docs/releasing.md).
@@ -40,8 +41,17 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.version }}
+  # Releases run one at a time, whatever their version. The image job moves latest, beta, X.Y and X only when
+  # its version is the newest, and that check and the push are minutes apart: two releases at once could each
+  # pass the check and the older one push last. Dry runs publish nothing, so each gets its own group. GitHub
+  # keeps one waiting run per group, so a third release started while two are queued drops the middle one;
+  # run that one again.
+  group: ${{ github.workflow }}-${{ inputs.dry-run && format('dry-run-{0}', github.run_id) || 'release' }}
   cancel-in-progress: false
+
+env:
+  # Full SemVer by the official grammar. The same pattern is in docker-image.yml.
+  SEMVER_RE: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
 
 permissions:
   contents: read
@@ -64,7 +74,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |-
           version="${INPUT_VERSION#v}"
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          if ! printf '%s' "$version" | grep -Eq "$SEMVER_RE"; then
             echo "::error::'$version' isn't a version like 1.2.0 or 1.3.0-rc.1"; exit 1
           fi
           tag="v$version"

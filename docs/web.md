@@ -20,7 +20,7 @@ nothing else on the network can reach it yet. See [Reaching it from elsewhere](#
 that.
 
 Released images are on GHCR as `ghcr.io/pacnpal/prherd`, tagged with the version (`1.4.0`, `1.4`, `1`) and
-`latest`. A prerelease moves `beta`. To run one without the compose file:
+`latest`, each pointing at the newest release it covers. A prerelease moves `beta`. To run one without the compose file:
 
 ```sh
 docker run -d --name prherd -p 127.0.0.1:8080:8080 -v prherd-data:/data \

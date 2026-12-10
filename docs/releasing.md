@@ -39,9 +39,12 @@ Pull requests run only the tests (`.github/workflows/test.yml`).
 | Linux, either | the release job | `install.sh`, with the release's version written in |
 | Docker | `ubuntu-latest`, arm64 by QEMU | the web version's image, `ghcr.io/pacnpal/prherd`, for linux/amd64 and linux/arm64 |
 
-The image is built by `docker-image.yml`, which Release calls once the release is published. It's tagged
-`X.Y.Z`, `X.Y`, `X` (from 1.0 on) and `latest`, or `beta` for a prerelease, then scanned with Trivy. A dry
-run builds both architectures and pushes nothing. It needs no secrets: GHCR takes the workflow's own token.
+The image is built by `docker-image.yml`, which Release calls once the release is published. Hadolint lints
+the Dockerfile first. The image is tagged `X.Y.Z`, then scanned with Trivy. `X.Y`, `X` (from 1.0 on) and
+`latest`, or `beta` for a prerelease, move only when it's the newest published release in that line, so a
+backport like 1.2.4 after 1.3.0 moves `1.2` and nothing else. Releases run one at a time so two can't race
+those tags. A dry run builds both architectures, pushes nothing, and lists the tags it would have pushed in
+its summary. It needs no secrets: GHCR takes the workflow's own token.
 
 To try an image without releasing, run Docker Image by hand on a branch and pick dev or beta. It's tagged
 `dev-<version>` (or `beta-<version>`) and never touches a release's tags:
