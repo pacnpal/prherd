@@ -160,6 +160,15 @@ jobs:
           ref: ${{ inputs.commit }}
           persist-credentials: false
 
+      - name: Commit
+        id: commit
+        # The commit checked out above, which isn't the run's own when an existing version is rebuilt. The sha- tag
+        # and the revision label come from it. (metadata-action's context: git can't do this: it fails on the
+        # detached HEAD a checkout by SHA leaves.)
+        run: |-
+          echo "full=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
@@ -179,9 +188,6 @@ jobs:
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          # The sha- tag and the revision label come from the commit checked out above, which isn't the run's own
-          # commit when an existing version is rebuilt.
-          context: git
           images: ${{ env.IMAGE }}
           flavor: |
             latest=false
@@ -192,11 +198,12 @@ jobs:
             type=semver,pattern={{major}},value=v${{ steps.v.outputs.version }},enable=${{ steps.newest.outputs.major == 'true' && !startsWith(steps.v.outputs.version, '0.') }}
             type=raw,value=latest,enable=${{ !inputs.prerelease && steps.newest.outputs.latest == 'true' }}
             type=raw,value=beta,enable=${{ inputs.prerelease && steps.newest.outputs.beta == 'true' }}
-            type=sha,prefix=${{ steps.v.outputs.prefix && format('{0}{1}-sha-', steps.v.outputs.prefix, steps.v.outputs.version) || 'sha-' }},format=short
+            type=raw,value=${{ steps.v.outputs.prefix && format('{0}{1}-', steps.v.outputs.prefix, steps.v.outputs.version) || '' }}sha-${{ steps.commit.outputs.short }}
           labels: |
             org.opencontainers.image.title=prherd
             org.opencontainers.image.description=Squash-merges the pull requests Codex has cleared: the web version
             org.opencontainers.image.version=${{ steps.v.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.commit.outputs.full }}
 
       - name: Build and push
         id: build
