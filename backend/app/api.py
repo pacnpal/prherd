@@ -48,6 +48,11 @@ def hosts(s: Session) -> list[str]:
     return list(dict.fromkeys(found))
 
 
+def account_hosts(s: Session) -> list[str]:
+    """hosts(), then any other host an account is connected for."""
+    return list(dict.fromkeys(hosts(s) + [row.host for row in s.exec(select(db.Account))]))
+
+
 @router.get("/state")
 def get_state(request: Request, s: Session = Depends(db.get_session)) -> dict:
     watcher = state(request).watcher
@@ -194,6 +199,32 @@ def delete_repo(repo_id: str, request: Request, s: Session = Depends(db.get_sess
     return {"ok": True}
 
 
+@router.get("/repos-available")
+def available_repos(s: Session = Depends(db.get_session)) -> list[dict]:
+    """Each connected account's repos to pick one to add, most recently pushed first, those already watched left
+    out. An account GitHub refuses or can't reach lists none, with why."""
+    watched = {r.id for r in db.repos(s)}
+    out = []
+    for host in account_hosts(s):
+        for name in accounts.names(s, host):
+            repos, error = [], ""
+            with prherd.as_account(name):
+                try:
+                    # ponytail: one page, the 100 pushed to last; page on if anyone misses an older repo
+                    listed = prherd.rest(host, "GET", "user/repos?sort=pushed&direction=desc&per_page=100") or []
+                except prherd.GitHubError as e:
+                    listed, error = [], str(e)
+            for repo in listed:
+                url = repo.get("html_url") or ""
+                repo_id = url.split("://", 1)[1].rstrip("/") if "://" in url else ""
+                if repo_id and repo_id not in watched:
+                    repos.append({"id": repo_id, "name": repo.get("full_name") or prherd.short(repo_id),
+                                  "pushed_at": repo.get("pushed_at"), "private": bool(repo.get("private")),
+                                  "can_merge": accounts.permission(repo) > 0})
+            out.append({"host": host, "name": name, "repos": repos, "error": error})
+    return out
+
+
 class Order(BaseModel):
     order: list[str]
 
@@ -278,9 +309,8 @@ def get_accounts(s: Session = Depends(db.get_session)) -> list[dict]:
     for row in db.repos(s):
         key = (row.id.split("/", 1)[0], row.account)
         using[key] = using.get(key, 0) + 1
-    known = hosts(s) + [row.host for row in s.exec(select(db.Account))]
     return [accounts.describe(host, name) | {"repos": using.get((host, name), 0)}
-            for host in dict.fromkeys(known) for name in accounts.names(s, host)]
+            for host in account_hosts(s) for name in accounts.names(s, host)]
 
 
 def connected(watcher, s: Session, host: str, login: str) -> None:

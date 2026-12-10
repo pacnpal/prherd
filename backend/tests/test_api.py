@@ -284,3 +284,13 @@ def test_log_pages_forward_without_skipping(client):
         assert [l.text for l in page] == ["line 2", "line 1", "line 0"]  # the oldest unread, newest first
         rest = log_lines(s, page[0].id, limit=10)
         assert [l.text for l in rest] == [f"line {i}" for i in (6, 5, 4, 3)]
+
+
+def test_available_repos_are_each_accounts_unwatched_ones_newest_push_first(client, github):
+    github.users["work-token"] = ("worker", {"work/api": "admin", "o/a": "pull"})
+    client.post("/api/accounts/token", json={"host": "github.com", "token": "work-token"})
+    client.post("/api/repos", json={"target": "o/b"})
+    listed = {a["name"]: [(r["id"], r["can_merge"]) for r in a["repos"]]
+              for a in client.get("/api/repos-available").json()}
+    assert listed == {"": [("github.com/o/a", True), ("github.com/o/c", True)],
+                      "worker": [("github.com/work/api", True), ("github.com/o/a", False)]}

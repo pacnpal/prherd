@@ -59,10 +59,14 @@ class FakeGitHub:
         self.sent.append((login, path))
         if path == "user":
             return 200, {"x-oauth-scopes": "repo, workflow"}, json.dumps({"login": login}).encode()
-        if (m := re.fullmatch(r"repos/([^/]+/[^/]+)", path)) and m[1] in repos:
-            level = repos[m[1]]
+        def describe(nwo):
+            level = repos[nwo]
             perms = {"admin": level == "admin", "maintain": False, "push": level in ("admin", "push"), "pull": True}
-            return 200, {}, json.dumps({"html_url": f"https://github.com/{m[1]}", "permissions": perms}).encode()
+            return {"html_url": f"https://github.com/{nwo}", "full_name": nwo, "permissions": perms}
+        if path.startswith("user/repos?"):  # listed in the order they were last pushed to
+            return 200, {}, json.dumps([describe(nwo) for nwo in repos]).encode()
+        if (m := re.fullmatch(r"repos/([^/]+/[^/]+)", path)) and m[1] in repos:
+            return 200, {}, json.dumps(describe(m[1])).encode()
         return 404, {}, b'{"message": "Not Found"}'
 
 
