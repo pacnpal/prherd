@@ -33,6 +33,10 @@
 				const fresh = await getLog(after);
 				if (!stopped && fresh.length) lines = [...fresh, ...lines].slice(0, 2000);
 				error = null;
+				if (!stopped && after && fresh.length === 500) {
+					timer = setTimeout(tick, 0); // more behind these: page through them now
+					return;
+				}
 			} catch (err) {
 				error = errorMessage(err);
 			} finally {

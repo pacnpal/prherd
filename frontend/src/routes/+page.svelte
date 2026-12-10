@@ -159,7 +159,7 @@
 				<p class="max-w-prose text-sm text-ink-muted">prherd squash-merges each open pull request Codex has cleared: a 👍 on the pull request, or its "Didn't find any major issues" review on the current head. Both must be newer than the latest push.</p>
 			</div>
 			<ol class="grid gap-2 text-sm">
-				<li><a href="/instance/account" class="text-accent underline">Sign in to GitHub</a> with an account that can merge there.</li>
+				<li><a href="/instance/account" class="text-accent underline">Connect a GitHub account</a> that can merge there. Connect as many as you need.</li>
 				<li><a href="/repos" class="text-accent underline">Add a repository</a> as owner/repo or its URL.</li>
 				<li>Label a pull request <code class="font-mono">do-not-merge</code> to keep prherd off it.</li>
 			</ol>

@@ -3,6 +3,7 @@
 	import { run } from '#lib/actions.js';
 	import { live } from '#lib/live.svelte.js';
 	import { toneColor } from '#lib/pulls.js';
+	import { writeClipboard } from '#lib/clipboard.js';
 	import { flashToast } from '#lib/toast.svelte.js';
 	import MergeDialog from '#lib/components/MergeDialog.svelte';
 	import VerdictPill from '#lib/components/VerdictPill.svelte';
@@ -16,12 +17,8 @@
 
 	async function copyLink() {
 		if (!pr) return;
-		try {
-			await navigator.clipboard.writeText(pr.url);
-			flashToast('Copied the link.', 'info');
-		} catch {
-			flashToast("Couldn't copy the link.");
-		}
+		const ok = await writeClipboard(pr.url);
+		flashToast(ok ? 'Copied the link.' : "Couldn't copy the link.", ok ? 'info' : 'error');
 	}
 	const button = 'rounded-lg border border-line bg-surface px-3 py-2 text-sm font-medium transition active:translate-y-px hover:border-line-strong disabled:cursor-not-allowed disabled:opacity-50';
 </script>

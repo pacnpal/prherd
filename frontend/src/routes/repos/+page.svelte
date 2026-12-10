@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { addRepo, errorMessage, orderRepos, removeRepo, setRepoActive } from '#lib/api.js';
+	import { accountLabel, accounts, loadAccounts } from '#lib/accounts.svelte.js';
+	import { addRepo, errorMessage, orderRepos, removeRepo, setRepoAccount, setRepoActive } from '#lib/api.js';
 	import { live, refresh } from '#lib/live.svelte.js';
 	import { flashToast } from '#lib/toast.svelte.js';
 	import type { Repo, RepoStatus } from '#lib/types.js';
@@ -12,6 +13,16 @@
 	let error = $state<string | null>(null);
 	let removed = $state<{ repo: Repo; at: number } | null>(null);
 
+	$effect(() => {
+		void loadAccounts();
+	});
+	const hostOf = (repo: Pick<Repo, 'id'>) => repo.id.split('/', 1)[0];
+	const choices = (repo: Pick<Repo, 'id'>) => accounts.list.filter((a) => a.host === hostOf(repo));
+	const who = (repo: Pick<Repo, 'id'>, name: string) => {
+		const found = choices(repo).find((a) => a.name === name);
+		return found ? accountLabel(found) : name ? `@${name}` : '$GH_TOKEN';
+	};
+
 	async function add(event: SubmitEvent) {
 		event.preventDefault();
 		if (!target.trim() || adding) return;
@@ -19,7 +30,13 @@
 		error = null;
 		try {
 			const row = await addRepo(target.trim());
-			flashToast(`Watching ${row.name}. Its first poll starts now.`, 'info');
+			await loadAccounts();
+			flashToast(
+				row.can_merge
+					? `Watching ${row.name} as ${who(row, row.account)}. Its first poll starts now.`
+					: `Watching ${row.name} as ${who(row, row.account)}, but no connected account can merge there. Connect one that can.`,
+				row.can_merge ? 'info' : 'error'
+			);
 			target = '';
 			await refresh();
 		} catch (err) {
@@ -50,6 +67,21 @@
 		void change(() => orderRepos(repo.active ? [...ids, ...others] : [...others, ...ids]));
 	}
 
+	async function pick(repo: Repo, account: string) {
+		try {
+			const row = await setRepoAccount(repo.id, account);
+			flashToast(
+				row.can_merge === false
+					? `${repo.name} is watched as ${who(repo, account)} now, but that account can't merge there.`
+					: `${repo.name} is watched as ${who(repo, account)} now.`,
+				row.can_merge === false ? 'error' : 'info'
+			);
+		} catch (err) {
+			flashToast(errorMessage(err));
+		}
+		await Promise.all([refresh(), loadAccounts()]);
+	}
+
 	async function remove(repo: Repo) {
 		removed = { repo, at: repos.findIndex((r) => r.id === repo.id) };
 		await change(() => removeRepo(repo.id));
@@ -60,7 +92,8 @@
 		const { repo, at } = removed;
 		removed = null;
 		await change(async () => {
-			await addRepo(repo.id);
+			const row = await addRepo(repo.id);
+			if (row.account !== repo.account) await setRepoAccount(repo.id, repo.account);
 			if (!repo.active) await setRepoActive(repo.id, false);
 			const ids = repos.map((r) => r.id).filter((id) => id !== repo.id);
 			ids.splice(at, 0, repo.id);
@@ -99,7 +132,10 @@
 			</button>
 		</div>
 		{#if error}<p role="alert" class="text-xs text-state-failed">{error}</p>{/if}
-		<p class="text-xs text-ink-muted">GitHub Enterprise works too: give the full URL. The account you sign in with needs write, maintain or admin access to merge.</p>
+		<p class="text-xs text-ink-muted">
+			prherd watches it as the <a href="/instance/account" class="text-accent underline">connected account</a> with the
+			most access there: write, maintain or admin can merge. GitHub Enterprise works too: give the full URL.
+		</p>
 	</form>
 
 	{#if removed}
@@ -124,6 +160,22 @@
 									{status.label}{#if repo.active} · {repo.open} open{/if}
 								</p>
 							</div>
+							{#if choices(repo).length > 1 || !choices(repo).some((a) => a.name === repo.account)}
+								<label class="flex items-center gap-2 text-xs text-ink-muted">
+									<span class="max-sm:sr-only">As</span>
+									<select value={repo.account} onchange={(e) => pick(repo, e.currentTarget.value)} aria-label="Account {repo.name} is watched as"
+										class="max-w-44 rounded-lg border border-line bg-surface-2 px-2 py-1.5 text-xs text-ink">
+										{#if !choices(repo).some((a) => a.name === repo.account)}
+											<option value={repo.account} disabled>{who(repo, repo.account)} (not connected)</option>
+										{/if}
+										{#each choices(repo) as account (account.name)}
+											<option value={account.name}>{accountLabel(account)}</option>
+										{/each}
+									</select>
+								</label>
+							{:else}
+								<span class="text-xs text-ink-muted" title="The account it's watched as">{who(repo, repo.account)}</span>
+							{/if}
 							<div class="flex items-center gap-1">
 								<button type="button" class={small} disabled={i === 0} aria-label="Move {repo.name} up" onclick={() => move(repo, -1)}>↑</button>
 								<button type="button" class={small} disabled={i === group.list.length - 1} aria-label="Move {repo.name} down" onclick={() => move(repo, 1)}>↓</button>

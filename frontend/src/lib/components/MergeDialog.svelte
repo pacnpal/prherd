@@ -20,7 +20,11 @@
 
 	async function merge() {
 		busy = true;
-		const ok = await run('merge', split.merge.map((pr) => pr.id));
+		const ok = await run(
+			'merge',
+			split.merge.map((pr) => pr.id),
+			Object.fromEntries(split.merge.map((pr) => [pr.id, pr.head_oid]))
+		);
 		busy = false;
 		dialog.close();
 		if (ok) ondone?.();

@@ -18,6 +18,7 @@ import type {
 	HealthResponse,
 	LogLine,
 	Repo,
+	RepoChange,
 	Settings,
 	State
 } from './types';
@@ -95,18 +96,24 @@ export const getLog = (after = 0) => request<LogLine[]>(`/log?after=${after}`);
 export const saveSettings = (changes: Partial<Settings>) => send<Settings>('PATCH', '/settings', changes);
 export const pollNow = () => send<{ ok: boolean }>('POST', '/poll');
 
-export const addRepo = (target: string) => send<Pick<Repo, 'id' | 'name' | 'active'>>('POST', '/repos', { target });
-export const setRepoActive = (id: string, active: boolean) => send('PATCH', `/repos/${id}`, { active });
+export const addRepo = (target: string) =>
+	send<Pick<Repo, 'id' | 'name' | 'active' | 'account'> & { can_merge: boolean }>('POST', '/repos', { target });
+export const setRepoActive = (id: string, active: boolean) => send<RepoChange>('PATCH', `/repos/${id}`, { active });
+export const setRepoAccount = (id: string, account: string) => send<RepoChange>('PATCH', `/repos/${id}`, { account });
 export const removeRepo = (id: string) => send('DELETE', `/repos/${id}`);
 export const orderRepos = (order: string[]) => send<string[]>('PUT', '/repos-order', { order });
 
 export type PullAction = 'merge' | 'review' | 'hold' | 'allow' | 'update';
-export const act = (action: PullAction, prs: string[]) =>
-	send<ActionResult[]>('POST', '/prs/actions', { action, prs });
+export const act = (action: PullAction, prs: string[], heads: Record<string, string> = {}) =>
+	send<ActionResult[]>('POST', '/prs/actions', { action, prs, heads });
 
-export const getAccount = (host: string) => request<Account>(`/account?host=${encodeURIComponent(host)}`);
+export const getAccounts = () => request<Account[]>('/accounts');
 export const startDeviceFlow = (host: string) => send<DeviceFlow>('POST', '/signin/device', { host });
 export const deviceFlow = (host: string) => request<DeviceFlow>(`/signin/device?host=${encodeURIComponent(host)}`);
 export const cancelDeviceFlow = (host: string) => send('DELETE', `/signin/device?host=${encodeURIComponent(host)}`);
-export const pasteToken = (host: string, token: string) => send<Account>('POST', '/signin/token', { host, token });
-export const signOut = (host: string) => send('POST', '/signout', { host });
+export const pasteToken = (host: string, token: string) => send<Account>('POST', '/accounts/token', { host, token });
+export const disconnect = (host: string, name: string) =>
+	send<{ ok: boolean; moved: { repo: string; account: string }[] }>(
+		'DELETE',
+		`/accounts?host=${encodeURIComponent(host)}&name=${encodeURIComponent(name)}`
+	);

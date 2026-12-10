@@ -11,10 +11,10 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlmodel import Session
+from sqlmodel import Session, select
 from starlette.requests import Request
 
-from app import auth, db, version, views
+from app import accounts, auth, db, version, views
 from app.engine import prherd
 
 public = APIRouter(prefix="/api")
@@ -58,7 +58,7 @@ def get_state(request: Request, s: Session = Depends(db.get_session)) -> dict:
     with watcher.lock:
         for row in db.repos(s):
             snap = watcher.snapshots.get(row.id) if row.active else None
-            repos.append({"id": row.id, "name": prherd.short(row.id), "active": row.active,
+            repos.append({"id": row.id, "name": prherd.short(row.id), "active": row.active, "account": row.account,
                           "status": views.repo_status(row.active, snap),
                           "open": len(snap.rows) if snap else 0,
                           "polled_at": snap.polled_at if snap else None,
@@ -103,30 +103,44 @@ def poll_now(request: Request) -> dict:
 
 class NewRepo(BaseModel):
     target: str = Field(min_length=1, max_length=500)
+    account: str | None = None  # a login, "" for the default sign-in, or None to pick the one that can merge
 
 
-def resolve(target: str) -> str:
-    """prherd.resolve(), without its local-checkout case: a path here names the server's disk, not the user's."""
+def locate(s: Session, target: str, account: str | None = None) -> tuple[str, str, bool]:
+    """A typed repo -> (host/owner/name as GitHub names it now, the account to use, whether it can merge there).
+    Without an account named, every connected one is asked and the one with the most access wins. A path names the
+    server's disk, not the user's, so a local checkout only works in the desktop app."""
     target = target.strip()
     if os.path.isdir(os.path.expanduser(target)) or target.startswith(("/", ".", "~")):
         raise HTTPException(422, "Give owner/repo or a URL. A local checkout only works in the desktop app.")
-    try:
-        return prherd.resolve(target)
-    except prherd.Unauthorized as e:
-        raise HTTPException(409, f"Sign in to {e.host} first, in Settings → Account.") from None
-    except RuntimeError as e:
-        raise HTTPException(422, str(e)) from None
+    parsed = prherd.parse_target(target)
+    if not parsed:
+        raise HTTPException(422, f"Can't tell which repo {target} is. Give owner/repo or a URL.")
+    host, nwo = prherd.remote_host(parsed[0], parsed[2]), parsed[1]
+    if not accounts.names(s, host) and not account:
+        raise HTTPException(409, f"Connect a GitHub account for {host} first, in GitHub accounts.")
+    found = accounts.best(s, host, nwo, account)
+    if found is None:
+        who = accounts.label(account) if account is not None else "any connected account"
+        raise HTTPException(422, f"{nwo} isn't on {host}, or {who} can't see it.")
+    url = found[1].get("html_url") or ""
+    if "://" not in url:
+        raise HTTPException(422, f"Can't resolve {target}.")
+    return url.split("://", 1)[1].rstrip("/"), found[0], accounts.permission(found[1]) > 0
 
 
 @router.post("/repos")
 def add_repo(body: NewRepo, request: Request, s: Session = Depends(db.get_session)) -> dict:
-    row = db.add_repo(s, resolve(body.target))
+    repo_id, account, can_merge = locate(s, body.target, body.account)
+    row = db.add_repo(s, repo_id, account)
     state(request).watcher.poll_now()
-    return {"id": row.id, "name": prherd.short(row.id), "active": row.active}
+    return {"id": row.id, "name": prherd.short(row.id), "active": row.active, "account": row.account,
+            "can_merge": can_merge}
 
 
 class RepoChange(BaseModel):
-    active: bool
+    active: bool | None = None
+    account: str | None = None
 
 
 @router.patch("/repos/{repo_id:path}")
@@ -134,15 +148,26 @@ def patch_repo(repo_id: str, body: RepoChange, request: Request, s: Session = De
     row = s.get(db.Repo, repo_id)
     if row is None:
         raise HTTPException(404, f"{repo_id} isn't watched")
-    row.active = body.active
+    can_merge = None
+    if body.account is not None and body.account != row.account:
+        host, nwo = row.id.split("/", 1)
+        if body.account not in accounts.names(s, host):
+            raise HTTPException(422, f"{accounts.label(body.account)} isn't connected for {host}.")
+        found = accounts.best(s, host, nwo, body.account)
+        if found is None:
+            raise HTTPException(422, f"{accounts.label(body.account)} can't see {nwo}.")
+        row.account, can_merge = body.account, accounts.permission(found[1]) > 0
+        state(request).watcher.forget(repo_id)  # what the old account saw
+    if body.active is not None:
+        row.active = body.active
     s.add(row)
     s.commit()
     watcher = state(request).watcher
-    if body.active:
+    if row.active:
         watcher.poll_now()  # polled right away, as in the window
     else:
         watcher.forget(repo_id)
-    return {"id": row.id, "active": row.active}
+    return {"id": row.id, "active": row.active, "account": row.account, "can_merge": can_merge}
 
 
 @router.delete("/repos/{repo_id:path}")
@@ -170,6 +195,7 @@ def put_order(body: Order, s: Session = Depends(db.get_session)) -> list[str]:
 class Action(BaseModel):
     action: Literal["merge", "review", "hold", "allow", "update"]
     prs: list[str] = Field(min_length=1, max_length=100)  # "host/owner/name#number"
+    heads: dict[str, str] = {}  # Merge now: each PR's head commit as the person confirming it saw it
 
 
 def parse_pr(pr_id: str) -> tuple[str, int]:
@@ -187,26 +213,35 @@ def act(body: Action, request: Request, s: Session = Depends(db.get_session)) ->
     watcher = state(request).watcher
     mode = "admin" if db.settings(s)["mode"] == "admin" else "force"
     results = []
+    if body.action == "merge" and (missing := [pr for pr in body.prs if pr not in body.heads]):
+        raise HTTPException(422, f"Merge now needs the head commit you confirmed for {', '.join(missing)}.")
     for pr_id in body.prs:
         repo, number = parse_pr(pr_id)
-        if body.action == "merge":
-            seen = watcher.find(repo, number)
-            if seen is None:
-                result = "not merged — not in the last poll"
-            elif seen[1] in ("don't merge", "merge conflict"):
-                result = f"not merged — {views.verdict(seen[1])['label']}"
-            else:
-                result = prherd.merge(repo, seen[0], mode, lambda repo=repo: db.is_active(repo))
-        elif body.action == "review":
-            result = prherd.request_review(repo, number)
-        elif body.action in ("hold", "allow"):
-            result = prherd.mark(repo, number, body.action == "hold")
-        else:
-            result = prherd.update_branch(repo, number)
+        with prherd.as_account(db.account_of(repo)):
+            result = act_on(watcher, body.action, mode, repo, number, body.heads.get(pr_id, ""))
         watcher.log(f"{pr_id}: {result}")
         results.append({"pr": pr_id, "result": result, "kind": prherd.kind_of(result)})
     watcher.poll_now()
     return results
+
+
+def act_on(watcher, action: str, mode: str, repo: str, number: int, confirmed: str = "") -> str:
+    """One PR's action, as the account its repo is watched with. Merge now merges only the head confirmed: a poll
+    that saw a newer push since the page showed it means that push wasn't confirmed, so it isn't merged."""
+    if action == "merge":
+        seen = watcher.find(repo, number)
+        if seen is None:
+            return "not merged — not in the last poll"
+        if seen[0].get("headRefOid") != confirmed:
+            return "not merged — new commits since you confirmed it; look again"
+        if seen[1] in ("don't merge", "merge conflict"):
+            return f"not merged — {views.verdict(seen[1])['label']}"
+        return prherd.merge(repo, seen[0], mode, lambda: db.is_active(repo))
+    if action == "review":
+        return prherd.request_review(repo, number)
+    if action in ("hold", "allow"):
+        return prherd.mark(repo, number, action == "hold")
+    return prherd.update_branch(repo, number)
 
 
 # --- GitHub sign-in ----------------------------------------------------------------------------------------------
@@ -220,17 +255,41 @@ class PastedToken(Host):
     token: str = Field(min_length=1, max_length=1000)
 
 
-@router.get("/account")
-def get_account(host: str) -> dict:
-    name = prherd.env_token(host)[0]
-    out = {"host": host, "env": name, "device_flow": host == "github.com", "signed_in": False}
-    try:
-        who = prherd.account(host)
-    except prherd.Unauthorized:
-        return out | {"error": f"GitHub refused ${name}" if name else ""}
-    except prherd.GitHubError as e:
-        return out | {"error": f"Couldn't check: {e}"}
-    return out | who | {"signed_in": True}
+@router.get("/accounts")
+def get_accounts(s: Session = Depends(db.get_session)) -> list[dict]:
+    """Every connected account, each host's in the order they were connected, with how many repos use it."""
+    using: dict[tuple[str, str], int] = {}
+    for row in db.repos(s):
+        key = (row.id.split("/", 1)[0], row.account)
+        using[key] = using.get(key, 0) + 1
+    known = hosts(s) + [row.host for row in s.exec(select(db.Account))]
+    return [accounts.describe(host, name) | {"repos": using.get((host, name), 0)}
+            for host in dict.fromkeys(known) for name in accounts.names(s, host)]
+
+
+def connected(watcher, s: Session, host: str, login: str) -> None:
+    """A new or renewed account: log it, give it any repo left without one, add PRHERD_REPOS it can now see, poll."""
+    watcher.log(f"{host}: connected @{login}")
+    for repo, account in accounts.reassign(s):
+        watcher.log(f"{repo}: now watched as {accounts.label(account)}")
+    seed(watcher, os.environ.get("PRHERD_REPOS", ""), quiet=True)
+
+
+def seed(watcher, targets: str, quiet: bool = False) -> None:
+    """PRHERD_REPOS: repos to watch, added if they aren't already, each as the account that can merge there.
+    quiet: say nothing about the ones still out of reach, as after connecting an account that isn't theirs."""
+    for target in targets.replace(",", " ").split():
+        with db.session() as s:
+            try:
+                repo, account, _ = locate(s, target)
+            except HTTPException as e:
+                if not quiet:
+                    watcher.log(f"{target}: can't add from PRHERD_REPOS ({e.detail})")
+                continue
+            if s.get(db.Repo, repo) is None:
+                db.add_repo(s, repo, account)
+                watcher.log(f"{repo}: added from PRHERD_REPOS, watched as {accounts.label(account)}")
+    watcher.poll_now()
 
 
 @router.post("/signin/device")
@@ -252,22 +311,29 @@ def cancel_device(host: str, request: Request) -> dict:
     return {"ok": True}
 
 
-@router.post("/signin/token")
-def paste_token(body: PastedToken, request: Request) -> dict:
+@router.post("/accounts/token")
+def paste_token(body: PastedToken, request: Request, s: Session = Depends(db.get_session)) -> dict:
     try:
-        who = prherd.use_token(body.host, body.token)
+        who = accounts.connect(s, body.host, lambda host: prherd.use_token(host, body.token))
     except prherd.SignInFailed as e:
         raise HTTPException(422, str(e)) from None
-    state(request).watcher.log(f"{body.host}: signed in as {who['login']}")
-    state(request).watcher.poll_now()
-    return who | {"signed_in": True}
+    connected(state(request).watcher, s, body.host, who["login"])
+    return accounts.describe(body.host, who["login"])
 
 
-@router.post("/signout")
-def sign_out(body: Host, request: Request) -> dict:
+@router.delete("/accounts")
+def disconnect(host: str, name: str, request: Request, s: Session = Depends(db.get_session)) -> dict:
+    """Sign an account out. Its repos move to another connected account that can see them, if there is one."""
+    if not name:
+        raise HTTPException(422, "The default sign-in comes from the environment. Unset GH_TOKEN to remove it.")
     try:
-        prherd.sign_out(body.host)
+        accounts.disconnect(s, host, name)
     except prherd.SignInFailed as e:
         raise HTTPException(409, str(e)) from None
-    state(request).watcher.log(f"{body.host}: signed out")
-    return {"ok": True}
+    watcher = state(request).watcher
+    watcher.log(f"{host}: disconnected @{name}")
+    moved = accounts.reassign(s)
+    for repo, account in moved:
+        watcher.log(f"{repo}: now watched as {accounts.label(account)}")
+    watcher.poll_now()
+    return {"ok": True, "moved": [{"repo": repo, "account": account} for repo, account in moved]}

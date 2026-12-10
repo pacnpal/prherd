@@ -15,6 +15,7 @@ export type Pull = {
 	author: string;
 	state: 'Open' | 'Draft' | 'Queued';
 	head: string;
+	head_oid: string;
 	age: string;
 	verdict: Verdict;
 	headline: { tone: Tone; title: string; note: string };
@@ -28,6 +29,7 @@ export type Repo = {
 	id: string;
 	name: string;
 	active: boolean;
+	account: string;
 	status: RepoStatus;
 	open: number;
 	polled_at: number | null;
@@ -57,17 +59,20 @@ export type AuthStatus = { required: boolean; ok: boolean };
 
 export type HealthResponse = { status: string; version: string };
 
+/** A connected GitHub account. name is its login, or "" for the host's own sign-in from GH_TOKEN. */
 export type Account = {
 	host: string;
+	name: string;
+	login: string;
 	env: string | null;
-	device_flow: boolean;
-	signed_in: boolean;
-	login?: string;
-	via?: string;
+	via: string;
 	where?: string;
-	scopes?: string[] | null;
-	error?: string;
+	scopes: string[] | null;
+	error: string;
+	repos: number;
 };
+
+export type RepoChange = { id: string; active: boolean; account: string; can_merge: boolean | null };
 
 export type DeviceFlow = {
 	state: 'none' | 'starting' | 'waiting' | 'done' | 'failed' | 'cancelled';

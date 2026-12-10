@@ -3,7 +3,7 @@
 </script>
 
 <svelte:head><title>Help · prherd</title></svelte:head>
-<section class="mx-auto flex w-full max-w-4xl flex-col gap-5 px-4 py-6 sm:px-8">
+<section class="flex max-w-3xl flex-col gap-5">
 	<header class="space-y-1">
 		<h1 class="text-2xl font-semibold tracking-tight text-ink">Help</h1>
 		<p class="text-sm text-ink-muted">Where common jobs live, and first steps when something breaks.</p>
@@ -16,7 +16,7 @@
 		<div class="grid gap-2 p-5 text-sm">
 			<h2 class="font-semibold text-ink">Common tasks</h2>
 			<ul class="grid gap-1 text-ink-muted">
-				<li><a class="text-accent underline" href="/instance/account">Sign in to GitHub</a>, or set <code class="font-mono">GH_TOKEN</code> on the container.</li>
+				<li><a class="text-accent underline" href="/instance/account">Connect your GitHub accounts</a>, or set <code class="font-mono">GH_TOKEN</code> on the container.</li>
 				<li><a class="text-accent underline" href="/repos">Add, pause, reorder or remove repositories.</a></li>
 				<li><a class="text-accent underline" href="/instance/merging">Change the merge mode, the interval, or turn Auto-merge off.</a></li>
 				<li>Select pull requests in <a class="text-accent underline" href="/">Pull requests</a> to request a Codex review, hold, allow, update or merge them.</li>

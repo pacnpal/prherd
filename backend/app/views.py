@@ -38,6 +38,7 @@ def pr_row(repo: str, pr: dict, v: Any, detail: dict | None, merging: bool, now:
         "author": author,
         "state": state,
         "head": head,
+        "head_oid": pr.get("headRefOid") or "",
         "age": age,
         "verdict": verdict(v),
         "headline": {"tone": tone, "title": title, "note": note},

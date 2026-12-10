@@ -33,33 +33,17 @@ def announce_token() -> None:
               "python -m app.mint.", flush=True)
 
 
-def seed_repos(watcher: Watcher, targets: str) -> None:
-    """PRHERD_REPOS: repos to watch, added at each start if they aren't already. Resolving one asks GitHub."""
-    for target in targets.replace(",", " ").split():
-        try:
-            repo = prherd.resolve(target)
-        except RuntimeError as e:
-            watcher.log(f"{target}: can't add from PRHERD_REPOS ({e})")
-            continue
-        with db.session() as s:
-            if s.get(db.Repo, repo) is None:
-                db.add_repo(s, repo)
-                watcher.log(f"{repo}: added from PRHERD_REPOS")
-    watcher.poll_now()
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.get_engine()
     announce_token()
     watcher = Watcher()
     app.state.watcher = watcher
-    app.state.signins = SignIns(lambda host, login: (watcher.log(f"{host}: signed in as {login}"),
-                                                     watcher.poll_now()))
+    app.state.signins = SignIns(lambda s, host, login: api.connected(watcher, s, host, login))
     watcher.log(f"prherd {version()} watching for a go-ahead from bot id {prherd.BOT_ID}")
     watcher.start()
     if targets := os.environ.get("PRHERD_REPOS", "").strip():
-        threading.Thread(target=seed_repos, args=(watcher, targets), daemon=True).start()
+        threading.Thread(target=api.seed, args=(watcher, targets), daemon=True).start()
     yield
     watcher.stop()
 

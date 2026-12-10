@@ -22,6 +22,15 @@ class Repo(SQLModel, table=True):
     id: str = Field(primary_key=True)  # host/owner/name, as prherd.resolve() names it
     position: int = 0
     active: bool = True
+    account: str = ""  # the login it's polled and merged as; "" is the host's own sign-in (GH_TOKEN)
+
+
+class Account(SQLModel, table=True):
+    """A GitHub account connected for a host. Its sign-in is prherd's, saved under host@login."""
+    id: str = Field(primary_key=True)  # host@login
+    host: str = Field(index=True)
+    login: str
+    added_at: float = Field(default_factory=time.time)
 
 
 class Setting(SQLModel, table=True):
@@ -50,6 +59,10 @@ def get_engine() -> Engine:
     path.parent.mkdir(parents=True, exist_ok=True)
     engine = create_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
     SQLModel.metadata.create_all(engine)
+    with engine.begin() as conn:  # columns added since a table was made: create_all only makes missing tables
+        have = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(repo)")}
+        if "account" not in have:
+            conn.exec_driver_sql("ALTER TABLE repo ADD COLUMN account VARCHAR NOT NULL DEFAULT ''")
     return engine
 
 
@@ -79,12 +92,12 @@ def repos(s: Session) -> list[Repo]:
     return list(s.exec(select(Repo).order_by(Repo.position)))
 
 
-def add_repo(s: Session, repo_id: str) -> Repo:
-    """Watch repo_id, at the end of the list. One already there is set active again."""
+def add_repo(s: Session, repo_id: str, account: str = "") -> Repo:
+    """Watch repo_id as account, at the end of the list. One already there is set active again."""
     row = s.get(Repo, repo_id)
     if row is None:
         row = Repo(id=repo_id, position=max((r.position for r in repos(s)), default=-1) + 1)
-    row.active = True
+    row.active, row.account = True, account
     s.add(row)
     s.commit()
     s.refresh(row)
@@ -99,6 +112,12 @@ def reorder(s: Session, order: list[str]) -> None:
         row.position = i
         s.add(row)
     s.commit()
+
+
+def account_of(repo_id: str) -> str:
+    with session() as s:
+        row = s.get(Repo, repo_id)
+        return row.account if row else ""
 
 
 def is_active(repo_id: str) -> bool:
@@ -121,5 +140,9 @@ def append_log(text: str, kind: str) -> LogLine:
 
 
 def log_lines(s: Session, after: int = 0, limit: int = 500) -> list[LogLine]:
-    rows = s.exec(select(LogLine).where(LogLine.id > after).order_by(LogLine.id.desc()).limit(limit))
-    return list(rows)
+    """Newest first. With after, the oldest lines past it instead, so a reader that missed more than limit pages
+    through them in order rather than skipping some; it asks again with the newest id it got."""
+    if not after:
+        return list(s.exec(select(LogLine).order_by(LogLine.id.desc()).limit(limit)))
+    rows = list(s.exec(select(LogLine).where(LogLine.id > after).order_by(LogLine.id).limit(limit)))
+    return rows[::-1]

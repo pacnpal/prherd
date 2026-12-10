@@ -36,7 +36,13 @@ class Watcher:
         self.polling: str | None = None
         self.merged: tuple[str, dict[str, int]] = ("", {})  # prherd.merged_today()'s tally
         self.thread: threading.Thread | None = None
-        prherd.SIGNED_OUT.append(lambda host: self.log(f"{host}: not signed in; sign in again from Settings"))
+        prherd.SIGNED_OUT.append(self.signed_out)
+
+    def signed_out(self, host: str) -> None:
+        """prherd says a sign-in stopped working. It's called on the thread that found out, as that account."""
+        name = prherd.ACCOUNT.get()
+        who = f"@{name}" if name else "the default sign-in"
+        self.log(f"{host}: GitHub refused {who}; connect it again in GitHub accounts")
 
     def log(self, msg: str) -> None:
         """A line for the activity log: printed for the container log, and kept in SQLite for the UI."""
@@ -76,12 +82,13 @@ class Watcher:
         while not self.halt.is_set():
             with db.session() as s:
                 interval = db.settings(s)["interval"]
-                active = [r.id for r in db.repos(s) if r.active]
+                active = [(r.id, r.account) for r in db.repos(s) if r.active]
             self.next_poll_at = None
-            for repo in active:
+            for repo, account in active:
                 if self.halt.is_set():
                     return
-                self.poll_one(repo)
+                with prherd.as_account(account):
+                    self.poll_one(repo)
             self.next_poll_at = time.time() + interval
             self.wake.wait(interval)
             self.wake.clear()
