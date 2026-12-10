@@ -13,6 +13,7 @@ import { clearToken, getToken } from './auth';
 import type {
 	Account,
 	ActionResult,
+	AvailableRepos,
 	AuthStatus,
 	DeviceFlow,
 	HealthResponse,
@@ -99,6 +100,7 @@ export const pollNow = () => send<{ ok: boolean }>('POST', '/poll');
 /** Watch a repo. account and active set it up in one step, as Undo puts a removed one back. */
 export const addRepo = (target: string, settings: { account?: string; active?: boolean } = {}) =>
 	send<Pick<Repo, 'id' | 'name' | 'active' | 'account'> & { can_merge: boolean }>('POST', '/repos', { target, ...settings });
+export const getAvailableRepos = () => request<AvailableRepos[]>('/repos-available');
 export const setRepoActive = (id: string, active: boolean) => send<RepoChange>('PATCH', `/repos/${id}`, { active });
 export const setRepoAccount = (id: string, account: string) => send<RepoChange>('PATCH', `/repos/${id}`, { account });
 export const refreshRepo = (id: string) => send('POST', `/repos/${id}/refresh`);

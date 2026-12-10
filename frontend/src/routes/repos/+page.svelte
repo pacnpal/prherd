@@ -1,9 +1,9 @@
 <script lang="ts">
 	import { accountLabel, accounts, loadAccounts } from '#lib/accounts.svelte.js';
-	import { addRepo, errorMessage, orderRepos, removeRepo, setRepoAccount, setRepoActive } from '#lib/api.js';
+	import { addRepo, errorMessage, getAvailableRepos, orderRepos, removeRepo, setRepoAccount, setRepoActive } from '#lib/api.js';
 	import { live, refresh } from '#lib/live.svelte.js';
 	import { flashToast } from '#lib/toast.svelte.js';
-	import type { Repo, RepoStatus } from '#lib/types.js';
+	import type { AvailableRepos, Repo, RepoStatus } from '#lib/types.js';
 
 	const repos = $derived(live.state?.repos ?? []);
 	const watched = $derived(repos.filter((r) => r.active));
@@ -12,10 +12,40 @@
 	let adding = $state(false);
 	let error = $state<string | null>(null);
 	let removed = $state<{ repo: Repo; at: number } | null>(null);
+	let available = $state<AvailableRepos[] | null>(null);
+	let sort = $state<'pushed' | 'name'>('pushed');
+
+	async function loadAvailable() {
+		try {
+			available = await getAvailableRepos();
+		} catch (err) {
+			available = [];
+			flashToast(`Couldn't list your repositories: ${errorMessage(err)}`);
+		}
+	}
 
 	$effect(() => {
 		void loadAccounts();
+		void loadAvailable();
 	});
+
+	/** Each account's repos, filtered by what's typed: last pushed first unless sorted by name. */
+	const picks = $derived.by(() => {
+		const query = target.trim().toLowerCase();
+		return (available ?? [])
+			.map((group) => {
+				const repos = group.repos.filter((r) => r.name.toLowerCase().includes(query));
+				if (sort === 'name') repos.sort((a, b) => a.name.localeCompare(b.name));
+				return { ...group, repos };
+			})
+			.filter((group) => group.repos.length || group.error);
+	});
+	const groupLabel = (group: AvailableRepos) => {
+		const found = accounts.list.find((a) => a.host === group.host && a.name === group.name);
+		const label = found ? accountLabel(found) : group.name ? `@${group.name}` : '$GH_TOKEN';
+		return group.host === 'github.com' ? label : `${label} · ${group.host}`;
+	};
+	const pushed = (at: string | null) => (at ? new Date(at).toLocaleDateString() : 'never pushed');
 	const hostOf = (repo: Pick<Repo, 'id'>) => repo.id.split('/', 1)[0];
 	const choices = (repo: Pick<Repo, 'id'>) => accounts.list.filter((a) => a.host === hostOf(repo));
 	const who = (repo: Pick<Repo, 'id'>, name: string) => {
@@ -25,22 +55,28 @@
 
 	async function add(event: SubmitEvent) {
 		event.preventDefault();
-		if (!target.trim() || adding) return;
+		if (target.trim() && (await watch(target.trim()))) target = '';
+	}
+
+	/** Watch a repo, as account if one's given, else as the connected one that can do the most there. */
+	async function watch(repo: string, account?: string): Promise<boolean> {
+		if (adding) return false;
 		adding = true;
 		error = null;
 		try {
-			const row = await addRepo(target.trim());
-			await loadAccounts();
+			const row = await addRepo(repo, account === undefined ? {} : { account });
+			await Promise.all([loadAccounts(), loadAvailable()]);
 			flashToast(
 				row.can_merge
 					? `Watching ${row.name} as ${who(row, row.account)}. Its first poll starts now.`
 					: `Watching ${row.name} as ${who(row, row.account)}, but no connected account can merge there. Connect one that can.`,
 				row.can_merge ? 'info' : 'error'
 			);
-			target = '';
 			await refresh();
+			return true;
 		} catch (err) {
 			error = errorMessage(err);
+			return false;
 		} finally {
 			adding = false;
 		}
@@ -85,6 +121,7 @@
 	async function remove(repo: Repo) {
 		removed = { repo, at: repos.findIndex((r) => r.id === repo.id) };
 		await change(() => removeRepo(repo.id));
+		await loadAvailable();
 	}
 
 	async function undo() {
@@ -104,6 +141,7 @@
 			ids.splice(at, 0, repo.id);
 			await orderRepos(ids);
 		});
+		await loadAvailable();
 	}
 
 	const SIGNED_OUT = { label: 'Signed out: connect its account again', color: 'var(--color-state-failed)' };
@@ -130,7 +168,7 @@
 	<form onsubmit={add} class="flex flex-col gap-3 rounded-[var(--radius-card)] border border-line bg-surface p-5">
 		<label for="repo-target" class="text-xs font-medium text-ink-muted">Add a repository</label>
 		<div class="flex flex-wrap gap-2">
-			<input id="repo-target" bind:value={target} placeholder="owner/repo or https://github.com/owner/repo" autocomplete="off" spellcheck="false"
+			<input id="repo-target" bind:value={target} placeholder="Filter your repositories, or owner/repo or a URL" autocomplete="off" spellcheck="false"
 				class="min-w-0 flex-1 rounded-lg border border-line bg-surface-2 px-3 py-2 font-mono text-sm placeholder:text-ink-dim" />
 			<button type="submit" disabled={!target.trim() || adding} aria-busy={adding}
 				class="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-accent-ink transition active:translate-y-px hover:bg-accent-strong disabled:cursor-not-allowed disabled:opacity-50">
@@ -138,8 +176,41 @@
 			</button>
 		</div>
 		{#if error}<p role="alert" class="text-xs text-state-failed">{error}</p>{/if}
+		{#if available === null}
+			<p class="text-xs text-ink-muted">Listing your repositories…</p>
+		{:else if picks.length}
+			<div class="flex items-center gap-2 text-xs text-ink-muted">
+				<span class="mr-auto">Your repositories, by account. Pick one to watch it as that account.</span>
+				<label for="repo-sort">Sort</label>
+				<select id="repo-sort" bind:value={sort} class="rounded-lg border border-line bg-surface-2 px-2 py-1 text-xs text-ink">
+					<option value="pushed">Last pushed</option>
+					<option value="name">Name</option>
+				</select>
+			</div>
+			<div class="max-h-80 overflow-y-auto rounded-lg border border-line bg-surface-2">
+				{#each picks as group (`${group.host}@${group.name}`)}
+					<section aria-label="Repositories of {groupLabel(group)}">
+						<h3 class="sticky top-0 border-b border-line bg-surface-2 px-3 py-1.5 text-xs font-semibold text-ink-muted">{groupLabel(group)}</h3>
+						{#if group.error}<p class="px-3 py-1.5 text-xs text-state-failed">{group.error}</p>{/if}
+						<ul>
+							{#each group.repos as repo (repo.id)}
+								<li>
+									<button type="button" disabled={adding} onclick={() => watch(repo.id, group.name)}
+										class="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-surface disabled:opacity-50">
+										<span class="min-w-0 flex-1 truncate font-mono text-sm text-ink">{repo.name}</span>
+										{#if repo.private}<span class="text-xs text-ink-dim">private</span>{/if}
+										{#if !repo.can_merge}<span class="text-xs text-ink-dim" title="This account can't merge there">read only</span>{/if}
+										<span class="shrink-0 text-xs text-ink-dim">{pushed(repo.pushed_at)}</span>
+									</button>
+								</li>
+							{/each}
+						</ul>
+					</section>
+				{/each}
+			</div>
+		{/if}
 		<p class="text-xs text-ink-muted">
-			prherd watches it as the <a href="/instance/account" class="text-accent underline">connected account</a> with the
+			Typed, prherd watches it as the <a href="/instance/account" class="text-accent underline">connected account</a> with the
 			most access there: write, maintain or admin can merge. GitHub Enterprise works too: give the full URL.
 		</p>
 	</form>

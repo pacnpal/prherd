@@ -78,6 +78,14 @@ export type Account = {
 	repos: number;
 };
 
+/** A connected account's repos not yet watched, most recently pushed first, to pick one to add. */
+export type AvailableRepos = {
+	host: string;
+	name: string;
+	repos: { id: string; name: string; pushed_at: string | null; private: boolean; can_merge: boolean }[];
+	error: string;
+};
+
 export type RepoChange = { id: string; active: boolean; account: string; can_merge: boolean | null };
 
 export type DeviceFlow = {
