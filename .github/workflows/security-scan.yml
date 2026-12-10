@@ -66,7 +66,7 @@ jobs:
         # A hand-run dev or beta build may be of any branch: its results stay in this log, off main's alerts.
         # The weekly and hand-run scans have no inputs, and always upload.
         if: always() && steps.found.outputs.yes == 'true' && (!inputs.image || inputs.upload) && hashFiles('trivy-results.sarif') != ''
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           sarif_file: trivy-results.sarif
           ref: refs/heads/main
