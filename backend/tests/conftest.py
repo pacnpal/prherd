@@ -63,8 +63,12 @@ class FakeGitHub:
             level = repos[nwo]
             perms = {"admin": level == "admin", "maintain": False, "push": level in ("admin", "push"), "pull": True}
             return {"html_url": f"https://github.com/{nwo}", "full_name": nwo, "permissions": perms}
-        if path.startswith("user/repos?"):  # listed in the order they were last pushed to
-            return 200, {}, json.dumps([describe(nwo) for nwo in repos]).encode()
+        if path.startswith("user/repos?"):  # listed in the order they were last pushed to, two a page
+            page = int(m[1]) if (m := re.search(r"[?&]page=(\d+)", path)) else 1
+            listed = list(repos)[(page - 1) * 2:page * 2]
+            more = len(repos) > page * 2
+            link = {"link": f'<{url.split("&page=")[0]}&page={page + 1}>; rel="next"'} if more else {}
+            return 200, link, json.dumps([describe(nwo) for nwo in listed]).encode()
         if (m := re.fullmatch(r"repos/([^/]+/[^/]+)", path)) and m[1] in repos:
             return 200, {}, json.dumps(describe(m[1])).encode()
         return 404, {}, b'{"message": "Not Found"}'
