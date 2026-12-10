@@ -157,7 +157,8 @@
 						</span>
 						<span class:warning={!snap.settings.auto_merge}>Auto-merge {snap.settings.auto_merge ? 'on' : 'off'}</span>
 						{#if next !== null}
-							<span class="tabular-nums">{next === 'polling' ? 'Polling…' : `Next poll in ${until(next)}`}</span>
+							<!-- Ticks every second: kept out of the posture's announcements, or a screen reader reads it all each time. -->
+							<span aria-live="off" class="tabular-nums">{next === 'polling' ? 'Polling…' : `Next poll in ${until(next)}`}</span>
 						{/if}
 					{/if}
 				{:else}
