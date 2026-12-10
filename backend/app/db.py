@@ -120,10 +120,12 @@ def account_of(repo_id: str) -> str:
         return row.account if row else ""
 
 
-def is_active(repo_id: str) -> bool:
+def watched_as(repo_id: str, account: str) -> bool:
+    """Whether repo_id is still active and watched as account: what prherd asks before each comment or merge,
+    so one started as an account stops once the repo is set inactive, removed or moved to another."""
     with session() as s:
         row = s.get(Repo, repo_id)
-        return bool(row and row.active)
+        return bool(row and row.active and row.account == account)
 
 
 def append_log(text: str, kind: str) -> LogLine:

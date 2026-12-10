@@ -123,7 +123,7 @@ class Watcher:
         account = db.account_of(repo) if account is None else account
 
         def live() -> bool:
-            return db.is_active(repo) and db.account_of(repo) == account
+            return db.watched_as(repo, account)
 
         with self.polls:
             with self.lock:

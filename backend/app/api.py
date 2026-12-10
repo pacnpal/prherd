@@ -230,15 +230,16 @@ def act(body: Action, request: Request, s: Session = Depends(db.get_session)) ->
         raise HTTPException(422, f"Merge now needs the head commit you confirmed for {', '.join(missing)}.")
     for pr_id in body.prs:
         repo, number = parse_pr(pr_id)
-        with prherd.as_account(db.account_of(repo)):
-            result = act_on(watcher, body.action, mode, repo, number, body.heads.get(pr_id, ""))
+        account = db.account_of(repo)
+        with prherd.as_account(account):
+            result = act_on(watcher, body.action, mode, repo, number, body.heads.get(pr_id, ""), account)
         watcher.log(f"{pr_id}: {result}")
         results.append({"pr": pr_id, "result": result, "kind": prherd.kind_of(result)})
     watcher.poll_now()
     return results
 
 
-def act_on(watcher, action: str, mode: str, repo: str, number: int, confirmed: str = "") -> str:
+def act_on(watcher, action: str, mode: str, repo: str, number: int, confirmed: str = "", account: str = "") -> str:
     """One PR's action, as the account its repo is watched with. Merge now merges only the head confirmed: a poll
     that saw a newer push since the page showed it means that push wasn't confirmed, so it isn't merged."""
     if action == "merge":
@@ -249,7 +250,7 @@ def act_on(watcher, action: str, mode: str, repo: str, number: int, confirmed: s
             return "not merged — new commits since you confirmed it; look again"
         if seen[1] in ("don't merge", "merge conflict"):
             return f"not merged — {views.verdict(seen[1])['label']}"
-        return prherd.merge(repo, seen[0], mode, lambda: db.is_active(repo))
+        return prherd.merge(repo, seen[0], mode, lambda: db.watched_as(repo, account))
     if action == "review":
         return prherd.request_review(repo, number)
     if action in ("hold", "allow"):

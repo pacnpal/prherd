@@ -201,6 +201,24 @@ def test_a_poll_stops_when_its_repo_moves_to_another_account(client, github, mon
     assert "github.com/o/a" not in watcher.snapshots and "github.com/o/a" not in watcher.seen
 
 
+def test_merge_now_stops_when_its_repo_moves_to_another_account(client, github, monkeypatch):
+    github.users["other-token"] = ("hubot", {"o/a": "pull"})
+    client.post("/api/accounts/token", json={"host": "github.com", "token": "other-token"})
+    client.post("/api/repos", json={"target": "o/a"})
+    client.app.state.watcher.snapshots["github.com/o/a"] = Snapshot(rows=[(pr(1), "👍")], polled_at=1.0)
+    asked = []
+
+    def merge(repo, p, mode, live):
+        asked.append(live())
+        client.patch("/api/repos/github.com/o/a", json={"account": "hubot"})  # switched mid-merge
+        asked.append(live())  # prherd asks right before the merge itself
+        return "not merged — stopped"
+    monkeypatch.setattr(prherd, "merge", merge)
+    client.post("/api/prs/actions", json={"action": "merge", "prs": ["github.com/o/a#1"],
+                                          "heads": {"github.com/o/a#1": "abcdef1234567890"}})
+    assert asked == [True, False]
+
+
 def test_merge_mode_follows_auto_merge(client):
     watcher = client.app.state.watcher
     client.patch("/api/settings", json={"mode": "force"})
