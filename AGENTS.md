@@ -17,7 +17,8 @@ gh workflow run release.yml --repo pacnpal/prherd --ref main -f version=1.2.0
 - The workflow tags `v<version>` on the commit it runs on, builds macOS (arm64, x64),
   Windows (x64, arm64, x86; installer and zip) and Linux (x64, arm64; tar.gz, deb, rpm, pacman,
   AppImage, plus install.sh), and the web version's Docker image (pushed to ghcr.io/pacnpal/prherd),
-  signs and notarizes the macOS apps, writes the notes and publishes the release. It
+  signs and notarizes the macOS apps, writes the notes and publishes the release. The image
+  then gets its own release, `docker-v<version>`, with notes about the web version only. It
   refuses a tag that already exists. It never runs on its own: not on a push, a tag or a
   merge.
 - To check the builds without publishing, add `-f dry-run=true`. That's how to test a

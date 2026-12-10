@@ -18,7 +18,8 @@ name: Release
 #            install.sh, which picks the right one
 #   Docker   the web version's image for linux/amd64 and linux/arm64, pushed to ghcr.io/pacnpal/prherd as X.Y.Z
 #            once the release is published (docker-image.yml). X.Y, X and latest (beta for a prerelease)
-#            move only when it's the newest release in that line.
+#            move only when it's the newest release in that line. Then the image gets its own release,
+#            docker-v<version>, with notes about the web version only (docker-release.yml).
 #
 # A release that isn't a prerelease then updates prherd's winget package, if the WINGET_TOKEN
 # secret is set (docs/releasing.md).
@@ -316,6 +317,11 @@ jobs:
           tag-pattern: 'v[0-9]*'
           title-template: '{tag} - {title}'
           append-changelog-link: ${{ needs.version.outputs.release }}  # a dry run's tag never exists
+          instructions: |
+            These notes are for people who use prherd's desktop app. The web version (backend/,
+            frontend/, the Dockerfile, docker-compose.yml, scripts/docker-entrypoint.sh) and its Docker
+            image get their own release with their own notes, so leave changes that only touch those out
+            of these notes.
 
       - name: Add the download table
         env:
@@ -355,6 +361,9 @@ jobs:
           rights on the repos you watch. The GitHub CLI isn't needed. Checksums are in [SHA256SUMS.txt]($url/SHA256SUMS.txt). The
           Windows builds aren't code-signed, so SmartScreen asks first: choose **More info**, then **Run
           anyway**. The Linux builds need glibc 2.31 or newer (Debian 11, Ubuntu 20.04, RHEL 9 and later).
+
+          The web version is \`ghcr.io/pacnpal/prherd:$VERSION\`, with its own notes in
+          [Docker v$VERSION]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/docker-v$VERSION).
           EOF
           } > "$RUNNER_TEMP/notes.md"
           { echo "## $TITLE"; echo; cat "$RUNNER_TEMP/notes.md"; echo; echo '```'; ls -l out; echo '```'; } \
@@ -384,6 +393,21 @@ jobs:
       id-token: write
       attestations: write
       security-events: write
+
+  docker-release:
+    name: Docker release
+    needs: [version, image]
+    uses: ./.github/workflows/docker-release.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+      prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
+      publish: ${{ needs.version.outputs.release == 'true' }}
+      commit: ${{ github.sha }}
+    secrets:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+    permissions:
+      contents: write
+      packages: read
 
   winget:
     name: Update the winget package

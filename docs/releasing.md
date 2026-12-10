@@ -46,6 +46,19 @@ backport like 1.2.4 after 1.3.0 moves `1.2` and nothing else. Releases run one a
 those tags. A dry run builds both architectures, pushes nothing, and lists the tags it would have pushed in
 its summary. It needs no secrets: GHCR takes the workflow's own token.
 
+The image then gets its own GitHub release, `docker-v<version>`, from `docker-release.yml`. A free model writes
+its notes from the same commits as the desktop release, covering only the web version: the backend, the frontend,
+the image and its `PRHERD_` settings. The desktop notes leave those changes out and link to it. The desktop
+release keeps GitHub's "Latest release" badge, because the README's `releases/latest/download/install.sh` needs
+the release with `install.sh` attached. That badge has nothing to do with the image's `latest` tag.
+
+To write (or rewrite) the Docker notes for a version that's already out, run Docker Release by hand. It refuses
+a version with no `v<version>` tag or no image on GHCR:
+
+```sh
+gh workflow run docker-release.yml --repo pacnpal/prherd -f version=1.3.0
+```
+
 To try an image without releasing, run Docker Image by hand on a branch and pick dev or beta. It's tagged
 `dev-<version>` (or `beta-<version>`) and never touches a release's tags:
 
