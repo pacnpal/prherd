@@ -8,7 +8,7 @@ COPY frontend/ ./
 RUN npm run build   # -> /fe/build (adapter-static, SPA fallback)
 
 # uv comes from the official image, as a named stage so COPY --from names an alias (DL3022).
-FROM ghcr.io/astral-sh/uv:0.13.14@sha256:c27ad011934a5ce853963fef628d402706dac38f6621bf9ccdae416e8fb225e8 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.17@sha256:8378047194bd6f361220fb1a9af9cebb3f348ae967f2c7d5997d47fc3dd64fe9 AS uv
 
 # Stage 2: runtime. prherd.py is stdlib-only and talks to GitHub over HTTPS, so the image
 # needs only Python, the backend's locked dependencies and tini.
