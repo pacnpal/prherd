@@ -8,7 +8,9 @@
 	import { live, refresh } from '#lib/live.svelte.js';
 	import { count, grouped, mergeable, nextPoll, until } from '#lib/pulls.js';
 	import { countdown } from '#lib/countdown.svelte.js';
+	import { logPanel, setLogOpen } from '#lib/log.svelte.js';
 	import { flashToast } from '#lib/toast.svelte.js';
+	import LiveLog from '#lib/components/LiveLog.svelte';
 	import MergeDialog from '#lib/components/MergeDialog.svelte';
 	import VerdictPill from '#lib/components/VerdictPill.svelte';
 	import type { Pull, RepoStatus } from '#lib/types.js';
@@ -185,6 +187,11 @@
 		<div class="rounded-xl border px-4 py-3 text-sm text-ink" style="border-color: color-mix(in oklab, var(--color-state-unhealthy) 40%, var(--color-line)); background: color-mix(in oklab, var(--color-state-unhealthy) 8%, var(--color-surface));">
 			<strong>Admin mode.</strong> Merges bypass branch protection. Change it in <a href="/instance/merging" class="text-accent underline">Merging</a>.
 		</div>
+	{/if}
+
+	{#if snap}
+		<!-- The log as it happens, folded until this browser opens it -->
+		<LiveLog open={logPanel.open} ontoggle={setLogOpen} />
 	{/if}
 
 	<!-- Content states -->
