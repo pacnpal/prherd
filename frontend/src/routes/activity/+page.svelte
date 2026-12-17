@@ -1,21 +1,10 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { errorMessage, getLog } from '#lib/api.js';
+	import { KINDS, follow, split } from '#lib/log.svelte.js';
 	import { toneColor } from '#lib/pulls.js';
 	import type { LogLine } from '#lib/types.js';
 
-	// prherd.KINDS: what each kind of line is about, and its tone.
-	const KINDS: Record<string, { label: string; tone: string }> = {
-		merge: { label: 'Merge', tone: 'acc' },
-		codex: { label: 'Codex', tone: 'ok' },
-		conflict: { label: 'Conflict', tone: 'bad' },
-		review: { label: 'Review', tone: 'warn' },
-		error: { label: 'Error', tone: 'err' },
-		poll: { label: 'Poll', tone: 'none' },
-		notice: { label: 'Notice', tone: 'acc' },
-		info: { label: 'Info', tone: 'none' }
-	};
 	const kind = $derived(page.url.searchParams.get('kind') ?? '');
 	let lines = $state<LogLine[]>([]);
 	let loading = $state(true);
@@ -24,32 +13,16 @@
 	const absolute = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
 	const clock = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' });
 
-	$effect(() => {
-		let stopped = false;
-		let timer: ReturnType<typeof setTimeout>;
-		async function tick() {
-			try {
-				const after = lines[0]?.id ?? 0;
-				const fresh = await getLog(after);
-				if (!stopped && fresh.length) lines = [...fresh, ...lines].slice(0, 2000);
-				error = null;
-				if (!stopped && after && fresh.length === 500) {
-					timer = setTimeout(tick, 0); // more behind these: page through them now
-					return;
-				}
-			} catch (err) {
-				error = errorMessage(err);
-			} finally {
+	$effect(() =>
+		follow(
+			() => lines[0]?.id ?? 0,
+			(fresh) => (lines = [...fresh, ...lines].slice(0, 2000)),
+			(err) => {
+				error = err;
 				loading = false;
 			}
-			if (!stopped) timer = setTimeout(tick, 3000);
-		}
-		void tick();
-		return () => {
-			stopped = true;
-			clearTimeout(timer);
-		};
-	});
+		)
+	);
 
 	function filter(value: string) {
 		const url = new URL(page.url.href);
@@ -57,10 +30,6 @@
 		else url.searchParams.delete('kind');
 		void goto(url, { replace: true });
 	}
-	const split = (text: string) => {
-		const m = text.match(/^(\S+\/\S+?): ([\s\S]*)$/);
-		return m ? { subject: m[1].replace(/^github\.com\//, ''), what: m[2] } : { subject: '', what: text };
-	};
 </script>
 
 <svelte:head><title>Activity · prherd</title></svelte:head>

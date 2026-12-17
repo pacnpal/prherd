@@ -65,6 +65,9 @@ All of the window's features are here, in a browser's form:
 - Merging: Auto-merge, the Queue, Force and Admin modes, and the polling interval.
 - A countdown to the next poll, in the top bar and on Poll now. Each browser can turn it off, under Merging.
 - Activity, the log, with a filter by kind.
+- A live log on Pull requests, like the window's Activity pane. It starts folded, and each browser remembers
+  whether it's open. It follows new lines unless you scroll up, and has Pause, a filter by kind or text, Copy,
+  Download and Clear.
 - Notifications, shown by the browser for a merge, a new conflict, a failed lookup or Codex clearing a pull
   request. Each browser picks which ones it wants. Browsers only show notifications on https or localhost.
 - A banner when GitHub stops taking an account's token. Its repos wait for it to be connected again, and the
