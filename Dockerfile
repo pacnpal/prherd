@@ -36,13 +36,15 @@ COPY backend/app/ ./app/
 COPY prherd.py /app/prherd.py
 COPY --from=frontend /fe/build /app/frontend/build
 
-# The release tag reaches the app as PRHERD_VERSION (.github/workflows/docker-image.yml).
-# A local build says 0.0.0-dev rather than a made-up number.
+# The release tag (.github/workflows/docker-image.yml) is stamped into prherd.py's __version__, as the desktop
+# build does (packaging/build.py). Not an environment variable: a container recreated with an older one's settings
+# would keep the old version. A local build says 0.0.0-dev rather than a made-up number.
 ARG APP_VERSION=0.0.0-dev
+RUN sed -i "s/^__version__ = \".*\"$/__version__ = \"${APP_VERSION}\"/" /app/prherd.py \
+    && grep -qx "__version__ = \"${APP_VERSION}\"" /app/prherd.py
 
 ENV PATH="/app/backend/.venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1 \
-    PRHERD_VERSION=${APP_VERSION} \
     PRHERD_HOST=0.0.0.0 \
     PRHERD_PORT=8080 \
     PRHERD_DATA_DIR=/data \

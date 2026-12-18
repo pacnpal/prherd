@@ -4,8 +4,8 @@ from __future__ import annotations
 
 
 def version() -> str:
-    """The release tag the image was built from, else prherd.py's own version."""
-    from app.config import get_settings
+    """prherd.py's own version, which the image build stamps with its release tag (Dockerfile). Not an environment
+    variable: a container recreated with an older one's settings would carry that version over."""
     from app.engine import prherd
 
-    return get_settings().version or prherd.__version__
+    return prherd.__version__

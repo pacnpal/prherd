@@ -289,11 +289,12 @@
 			</div>
 		{/if}
 
-		<div class={['grid items-start gap-6', board.columns && 'lg:grid-cols-2']}>
+		<!-- Columns flow like a newspaper's, so a short repo doesn't leave a gap beside a tall one, as a grid's rows would. -->
+		<div class={[board.columns && 'lg:columns-2 lg:gap-6']}>
 		{#each groups as group (group.repo.id)}
 			{@const status = group.repo.signed_out ? SIGNED_OUT : STATUS[group.repo.status]}
 			{@const folded = board.collapsed.includes(group.repo.id)}
-			<section aria-label={group.repo.name} class="@container min-w-0 overflow-hidden rounded-xl border border-line bg-surface">
+			<section aria-label={group.repo.name} class="@container mb-6 break-inside-avoid overflow-hidden rounded-xl border border-line bg-surface">
 				<header class="flex flex-wrap items-center gap-3 border-line bg-surface-2 px-4 py-2.5" class:border-b={!folded}>
 					<button type="button" onclick={() => setCollapsed([group.repo.id], !folded)} aria-expanded={!folded} aria-controls="prs-{group.repo.id}" aria-label="{folded ? 'Expand' : 'Collapse'} {group.repo.name}" class="-ml-1 rounded p-0.5 text-ink-muted hover:text-ink">
 						<svg class={['size-4 transition-transform', folded && '-rotate-90']} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -311,7 +312,7 @@
 				</header>
 				<ul id="prs-{group.repo.id}" hidden={folded} class="divide-y divide-line">
 					{#each group.prs as pr (pr.id)}
-						<li class="grid grid-cols-[auto_1fr] items-start gap-3 px-4 py-3 transition hover:bg-surface-2 @xl:grid-cols-[auto_1fr_auto]" style={pr.verdict.tone === 'bad' ? 'background: color-mix(in oklab, var(--color-state-failed) 5%, transparent);' : pr.verdict.tone === 'err' ? 'background: color-mix(in oklab, var(--color-state-unhealthy) 5%, transparent);' : ''}>
+						<li class="grid grid-cols-[auto_1fr] items-start gap-3 px-4 py-3 transition hover:bg-surface-2 @lg:grid-cols-[auto_1fr_auto]" style={pr.verdict.tone === 'bad' ? 'background: color-mix(in oklab, var(--color-state-failed) 5%, transparent);' : pr.verdict.tone === 'err' ? 'background: color-mix(in oklab, var(--color-state-unhealthy) 5%, transparent);' : ''}>
 							<input type="checkbox" aria-label="Select #{pr.number}" checked={selected.has(pr.id)} onchange={() => toggle(pr)} class="mt-1 accent-[var(--color-accent)]" />
 							<div class="min-w-0">
 								<a href="/pull?id={encodeURIComponent(pr.id)}" class="block truncate text-sm font-semibold text-ink hover:text-accent">
@@ -325,7 +326,7 @@
 									<span style="color: {stateColor(pr.state)};">{pr.state}</span>
 								</p>
 							</div>
-							<div class="col-start-2 @xl:col-start-auto">
+							<div class="col-start-2 @lg:col-start-auto">
 								<VerdictPill label={pr.verdict.label} tone={pr.verdict.tone} pulse={pr.verdict.key === 'reviewing'} />
 							</div>
 						</li>

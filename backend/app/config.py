@@ -21,8 +21,6 @@ class Settings(BaseSettings):
     data_dir: Path = Path("data")
     # The built SPA, served as the catch-all. Unset or missing: the API alone is served.
     frontend_dir: Path | None = None
-    # The release tag, set by the image build. Empty: prherd.py's own __version__.
-    version: str = ""
 
     # Who may reach the UI and API (see app.auth). Loopback is always allowed from loopback.
     # Extra hostnames the Host and Origin headers may name, comma-separated: a reverse proxy's or tunnel's name.
