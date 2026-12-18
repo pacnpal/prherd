@@ -56,7 +56,8 @@ path would name the server's disk.
 
 All of the window's features are here, in a browser's form:
 
-- The pull request list, with the same six views, search, a repo filter, and counts for each.
+- The pull request list, with the same six views, search, a repo filter, and counts for each. Show it as one
+  list or in two columns, and fold any repo or all of them. This browser remembers both.
 - A page for each pull request, with its status, merge readiness checks and timeline.
 - Merge now, Request review, Don't merge, Allow merge, Update branch and Copy link, on one pull request or a
   selection. Merge now confirms first and merges only the head commit you saw.

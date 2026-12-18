@@ -8,6 +8,7 @@
 	import { live, refresh } from '#lib/live.svelte.js';
 	import { count, grouped, mergeable, nextPoll, until } from '#lib/pulls.js';
 	import { countdown } from '#lib/countdown.svelte.js';
+	import { board, setCollapsed, setColumns } from '#lib/board.svelte.js';
 	import { logPanel, setLogOpen } from '#lib/log.svelte.js';
 	import { flashToast } from '#lib/toast.svelte.js';
 	import LiveLog from '#lib/components/LiveLog.svelte';
@@ -25,6 +26,7 @@
 	const view = $derived(snap?.views.find((v) => v.key === viewKey));
 	const groups = $derived(snap ? grouped(snap, view, query, repoFilter) : []);
 	const listed = $derived(groups.flatMap((g) => g.prs));
+	const allFolded = $derived(groups.every((g) => board.collapsed.includes(g.repo.id)));
 	const selected = new SvelteSet<string>();
 	const chosen = $derived(listed.filter((pr) => selected.has(pr.id)));
 	const count_ = (key: string) => {
@@ -241,12 +243,25 @@
 					{#each activeRepos as repo (repo.id)}<option value={repo.id}>{repo.name}</option>{/each}
 				</select>
 			</div>
-			<div role="group" aria-label="Views" class="flex flex-wrap gap-2">
-				{#each snap.views as v (v.key)}
-					<button type="button" class="nav-item px-3" aria-pressed={viewKey === v.key} onclick={() => setParam('view', v.key === 'all' ? '' : v.key)}>
-						{v.label}<span class="font-mono text-xs tabular-nums opacity-70">{count(snap, v, repoFilter)}</span>
-					</button>
-				{/each}
+			<div class="flex flex-wrap items-center gap-2">
+				<div role="group" aria-label="Views" class="flex flex-wrap gap-2">
+					{#each snap.views as v (v.key)}
+						<button type="button" class="nav-item px-3" aria-pressed={viewKey === v.key} onclick={() => setParam('view', v.key === 'all' ? '' : v.key)}>
+							{v.label}<span class="font-mono text-xs tabular-nums opacity-70">{count(snap, v, repoFilter)}</span>
+						</button>
+					{/each}
+				</div>
+				<div class="ml-auto flex flex-wrap gap-2">
+					{#if groups.length}
+						<button type="button" class="nav-item px-3" onclick={() => setCollapsed(groups.map((g) => g.repo.id), !allFolded)}>
+							{allFolded ? 'Expand all' : 'Collapse all'}
+						</button>
+					{/if}
+					<div role="group" aria-label="Layout" class="flex gap-2">
+						<button type="button" class="nav-item px-3" aria-pressed={!board.columns} onclick={() => setColumns(false)}>List</button>
+						<button type="button" class="nav-item px-3" aria-pressed={board.columns} onclick={() => setColumns(true)}>Columns</button>
+					</div>
+				</div>
 			</div>
 		</div>
 
@@ -274,10 +289,17 @@
 			</div>
 		{/if}
 
+		<div class={['grid items-start gap-6', board.columns && 'lg:grid-cols-2']}>
 		{#each groups as group (group.repo.id)}
 			{@const status = group.repo.signed_out ? SIGNED_OUT : STATUS[group.repo.status]}
-			<section aria-label={group.repo.name} class="overflow-hidden rounded-xl border border-line bg-surface">
-				<header class="flex flex-wrap items-center gap-3 border-b border-line bg-surface-2 px-4 py-2.5">
+			{@const folded = board.collapsed.includes(group.repo.id)}
+			<section aria-label={group.repo.name} class="@container min-w-0 overflow-hidden rounded-xl border border-line bg-surface">
+				<header class="flex flex-wrap items-center gap-3 border-line bg-surface-2 px-4 py-2.5" class:border-b={!folded}>
+					<button type="button" onclick={() => setCollapsed([group.repo.id], !folded)} aria-expanded={!folded} aria-controls="prs-{group.repo.id}" aria-label="{folded ? 'Expand' : 'Collapse'} {group.repo.name}" class="-ml-1 rounded p-0.5 text-ink-muted hover:text-ink">
+						<svg class={['size-4 transition-transform', folded && '-rotate-90']} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+							<path d="m6 9 6 6 6-6" />
+						</svg>
+					</button>
 					<input type="checkbox" aria-label="Select all in {group.repo.name}" checked={group.prs.every((pr) => selected.has(pr.id))} onchange={(e) => selectAll(group.prs, e.currentTarget.checked)} class="accent-[var(--color-accent)]" />
 					<a href="https://{group.repo.id}" target="_blank" rel="noopener noreferrer" class="font-mono text-sm font-semibold text-ink hover:underline">{group.repo.name}</a>
 					<span class="inline-flex items-center gap-1.5 text-xs" style="color: {status.color};">
@@ -287,9 +309,9 @@
 					<button type="button" onclick={() => refreshOne(group.repo.id)} disabled={refreshing === group.repo.id} aria-busy={refreshing === group.repo.id} title="Poll it now, without merging" class="ml-auto rounded-lg px-2 py-0.5 text-xs text-ink-muted hover:text-ink disabled:opacity-50">{refreshing === group.repo.id ? 'Refreshing…' : 'Refresh'}</button>
 					<span class="font-mono text-xs text-ink-dim tabular-nums">{group.prs.length}</span>
 				</header>
-				<ul class="divide-y divide-line">
+				<ul id="prs-{group.repo.id}" hidden={folded} class="divide-y divide-line">
 					{#each group.prs as pr (pr.id)}
-						<li class="grid grid-cols-[auto_1fr] items-start gap-3 px-4 py-3 transition hover:bg-surface-2 sm:grid-cols-[auto_1fr_auto]" style={pr.verdict.tone === 'bad' ? 'background: color-mix(in oklab, var(--color-state-failed) 5%, transparent);' : pr.verdict.tone === 'err' ? 'background: color-mix(in oklab, var(--color-state-unhealthy) 5%, transparent);' : ''}>
+						<li class="grid grid-cols-[auto_1fr] items-start gap-3 px-4 py-3 transition hover:bg-surface-2 @xl:grid-cols-[auto_1fr_auto]" style={pr.verdict.tone === 'bad' ? 'background: color-mix(in oklab, var(--color-state-failed) 5%, transparent);' : pr.verdict.tone === 'err' ? 'background: color-mix(in oklab, var(--color-state-unhealthy) 5%, transparent);' : ''}>
 							<input type="checkbox" aria-label="Select #{pr.number}" checked={selected.has(pr.id)} onchange={() => toggle(pr)} class="mt-1 accent-[var(--color-accent)]" />
 							<div class="min-w-0">
 								<a href="/pull?id={encodeURIComponent(pr.id)}" class="block truncate text-sm font-semibold text-ink hover:text-accent">
@@ -303,7 +325,7 @@
 									<span style="color: {stateColor(pr.state)};">{pr.state}</span>
 								</p>
 							</div>
-							<div class="col-start-2 sm:col-start-auto">
+							<div class="col-start-2 @xl:col-start-auto">
 								<VerdictPill label={pr.verdict.label} tone={pr.verdict.tone} pulse={pr.verdict.key === 'reviewing'} />
 							</div>
 						</li>
@@ -311,6 +333,7 @@
 				</ul>
 			</section>
 		{/each}
+		</div>
 	{/if}
 </section>
 
