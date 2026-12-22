@@ -12,7 +12,7 @@ FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada
 
 # Stage 2: runtime. prherd.py is stdlib-only and talks to GitHub over HTTPS, so the image
 # needs only Python, the backend's locked dependencies and tini.
-FROM python:3.15-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc AS runtime
+FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017 AS runtime
 
 # Remove the base image's system pip: nothing uses it (the app runs from a uv venv), and its
 # vendored packages carry HIGH CVEs no pip release has picked up yet.
