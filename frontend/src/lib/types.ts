@@ -63,6 +63,12 @@ export type LogLine = { id: number; at: number; text: string; kind: string };
 
 export type AuthStatus = { required: boolean; ok: boolean };
 
+/** The optional MCP server at /mcp. token_required: whether its clients need a sign-in token. */
+export type McpStatus = { enabled: boolean; token_required: boolean };
+
+/** A sign-in token, without its plaintext. current: the one this browser is signed in with. */
+export type SignInToken = { id: number; name: string; prefix: string; created_at: number; current: boolean };
+
 export type HealthResponse = { status: string; version: string };
 
 /** A connected GitHub account. name is its login, or "" for the host's own sign-in from GH_TOKEN. */

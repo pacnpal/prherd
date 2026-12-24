@@ -75,6 +75,7 @@ All of the window's features are here, in a browser's form:
   rest keep going.
 - Light, dark or the system's theme, and the window's keys: ⌘K, Ctrl+K or / to search, Esc to clear, ⌘A or
   Ctrl+A to select every pull request listed.
+- An optional MCP server, so an AI client can do all of this too. See [The MCP server](#the-mcp-server).
 
 What stays in the desktop app is what only makes sense on your own computer: opening at login, the macOS menu
 bar item, adding a local checkout and using gh's sign-in.
@@ -109,6 +110,26 @@ docker exec -u 10001 prherd python -m app.mint
 ```
 
 `PRHERD_ADMIN_TOKEN` sets one that always works, for setups that can't read the log.
+
+## The MCP server
+
+prherd can serve its features as MCP tools, so a client like Claude Code can check on pull requests and act on
+them. It's off until you turn it on in **MCP server**. That page has the address and the config to copy. It's
+streamable HTTP, at `/mcp` on the same port:
+
+```sh
+claude mcp add --transport http prherd http://127.0.0.1:8080/mcp
+```
+
+It's reached the same way as the UI, so `PRHERD_ALLOWED_HOSTS` and the rest apply to it. When the UI needs a
+sign-in token, so does `/mcp`, sent as `Authorization: Bearer <token>`. Make one for each client on the **MCP
+server** page, and revoke it there when you're done with it. A token signs in to the UI too, so treat it like a
+password. Clients that only sign in with OAuth can't connect when a token is needed.
+
+The tools cover pull requests, repositories, merging, polling, activity and GitHub accounts. A client can change
+the merge mode and merge a pull request, which can't be undone, so have it ask before it runs those. Merge now
+needs the head commit the client saw, and acting on a pull request only works in a repo prherd watches. No tool
+makes a sign-in token or turns the MCP server on or off.
 
 ## Settings
 

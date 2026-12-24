@@ -18,9 +18,11 @@ import type {
 	DeviceFlow,
 	HealthResponse,
 	LogLine,
+	McpStatus,
 	Repo,
 	RepoChange,
 	Settings,
+	SignInToken,
 	State
 } from './types';
 
@@ -110,6 +112,12 @@ export const orderRepos = (order: string[]) => send<string[]>('PUT', '/repos-ord
 export type PullAction = 'merge' | 'review' | 'hold' | 'allow' | 'update';
 export const act = (action: PullAction, prs: string[], heads: Record<string, string> = {}) =>
 	send<ActionResult[]>('POST', '/prs/actions', { action, prs, heads });
+
+export const getMcp = () => request<McpStatus>('/mcp');
+export const setMcp = (enabled: boolean) => send<McpStatus>('PUT', '/mcp', { enabled });
+export const getTokens = () => request<SignInToken[]>('/tokens');
+export const createToken = (name: string) => send<{ token: string }>('POST', '/tokens', { name });
+export const revokeToken = (id: number) => send('DELETE', `/tokens/${id}`);
 
 export const getAccounts = () => request<Account[]>('/accounts');
 export const startDeviceFlow = (host: string) => send<DeviceFlow>('POST', '/signin/device', { host });

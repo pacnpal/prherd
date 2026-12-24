@@ -3,7 +3,7 @@
 1. Host/Origin allowlist on every request (a DNS-rebinding defense). Loopback names pass only when the peer
    itself is loopback (or a trusted proxy such as the Docker bridge gateway). PRHERD_ALLOWED_HOSTS adds names,
    and PRHERD_ALLOW_PRIVATE_LAN lets private-network peers in by a private IP address.
-2. A sign-in token on /api, required once the UI is reachable off this machine (PRHERD_AUTH=auto), always
+2. A sign-in token on /api and /mcp, required once the UI is reachable off this machine (PRHERD_AUTH=auto), always
    (always) or never (off). The first start that needs one mints it and prints it to the container log.
    /api/health and /api/auth/status stay open.
 

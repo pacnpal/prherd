@@ -88,6 +88,12 @@ def save_settings(s: Session, changes: dict[str, Any]) -> None:
     s.commit()
 
 
+def mcp_enabled(s: Session) -> bool:
+    """Whether /mcp answers. Apart from settings(), so the merge settings routes and tools can't change it."""
+    row = s.get(Setting, "mcp")
+    return row is not None and json.loads(row.value) is True
+
+
 def repos(s: Session) -> list[Repo]:
     return list(s.exec(select(Repo).order_by(Repo.position)))
 
