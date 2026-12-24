@@ -290,6 +290,56 @@ def act_on(watcher, action: str, mode: str, repo: str, number: int, confirmed: s
     return prherd.update_branch(repo, number)
 
 
+# --- the MCP server, and tokens for its clients ------------------------------------------------------------------
+
+
+class McpSwitch(BaseModel):
+    enabled: bool
+
+
+@router.get("/mcp")
+def get_mcp(s: Session = Depends(db.get_session)) -> dict:
+    return {"enabled": db.mcp_enabled(s), "token_required": auth.enforced()}
+
+
+@router.put("/mcp")
+def put_mcp(body: McpSwitch, request: Request, s: Session = Depends(db.get_session)) -> dict:
+    db.save_settings(s, {"mcp": body.enabled})
+    state(request).watcher.log(f"MCP server turned {'on' if body.enabled else 'off'}")
+    return get_mcp(s)
+
+
+class NewToken(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+
+
+def describe_token(row: db.Token, request: Request) -> dict:
+    return {"id": row.id, "name": row.name, "prefix": row.prefix, "created_at": row.created_at,
+            "current": row.token_hash == auth.hash_token(auth.bearer(request))}
+
+
+@router.get("/tokens")
+def get_tokens(request: Request, s: Session = Depends(db.get_session)) -> list[dict]:
+    """The sign-in tokens, never their plaintext. current: the one this request signed in with."""
+    return [describe_token(row, request) for row in s.exec(select(db.Token).order_by(db.Token.id))]
+
+
+@router.post("/tokens")
+def add_token(body: NewToken, s: Session = Depends(db.get_session)) -> dict:
+    """A new sign-in token. This response is the only place its plaintext appears."""
+    return {"token": auth.mint(s, body.name)}
+
+
+@router.delete("/tokens/{token_id}")
+def delete_token(token_id: int, request: Request, s: Session = Depends(db.get_session)) -> dict:
+    if row := s.get(db.Token, token_id):
+        if describe_token(row, request)["current"]:
+            raise HTTPException(409, "You're signed in with this token. Sign in with another to revoke it.")
+        s.delete(row)
+        s.commit()
+    return {"ok": True}
+
+
 # --- GitHub sign-in ----------------------------------------------------------------------------------------------
 
 

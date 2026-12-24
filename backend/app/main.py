@@ -1,4 +1,4 @@
-"""One process, one port: /api, and the built SPA as the catch-all. The watcher polls on a thread beside it."""
+"""One process, one port: /api, /mcp, and the built SPA as the catch-all. The watcher polls on a thread beside it."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from starlette.exceptions import HTTPException
 from starlette.staticfiles import StaticFiles
 
-from app import api, auth, db, version
+from app import api, auth, db, mcp_server, version
 from app.config import get_settings
 from app.engine import prherd
 from app.signin import SignIns
@@ -44,18 +44,20 @@ async def lifespan(app: FastAPI):
     watcher.start()
     if targets := os.environ.get("PRHERD_REPOS", "").strip():
         threading.Thread(target=api.seed, args=(watcher, targets), daemon=True).start()
-    yield
+    async with app.state.mcp.manager.run():
+        yield
     watcher.stop()
 
 
 class SPA(StaticFiles):
-    """The built SvelteKit app: a file if there is one, else index.html for the client-side router."""
+    """The built SvelteKit app: a file if there is one, else index.html for the client-side router.
+    Not under .well-known: an MCP client looks there for a sign-in server, and a page of HTML isn't one."""
 
     async def get_response(self, path, scope):
         try:
             return await super().get_response(path, scope)
         except HTTPException as e:
-            if e.status_code != 404 or path.startswith("api"):
+            if e.status_code != 404 or path.startswith(("api", ".well-known")):
                 raise
             return await super().get_response("index.html", scope)
 
@@ -73,9 +75,10 @@ def create_app() -> FastAPI:
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         return response
 
-    # Before the SPA mount, so /api wins over the client-side router.
+    # Before the SPA mount, so /api and /mcp win over the client-side router.
     app.include_router(api.public)
     app.include_router(api.router)
+    app.state.mcp = mcp_server.mount(app)
     frontend = get_settings().frontend_dir
     if frontend and (frontend / "index.html").is_file():
         app.mount("/", SPA(directory=frontend, html=True), name="spa")

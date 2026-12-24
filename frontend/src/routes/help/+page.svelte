@@ -19,6 +19,7 @@
 				<li><a class="text-accent underline" href="/instance/account">Connect your GitHub accounts</a>, or set <code class="font-mono">GH_TOKEN</code> on the container.</li>
 				<li><a class="text-accent underline" href="/repos">Add, pause, reorder or remove repositories.</a></li>
 				<li><a class="text-accent underline" href="/instance/merging">Change the merge mode, the interval, or turn Auto-merge off.</a></li>
+				<li><a class="text-accent underline" href="/instance/mcp">Let an AI client run prherd</a> through its MCP server.</li>
 				<li>Select pull requests in <a class="text-accent underline" href="/">Pull requests</a> to request a Codex review, hold, allow, update or merge them.</li>
 			</ul>
 		</div>

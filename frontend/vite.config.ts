@@ -76,7 +76,8 @@ export default defineConfig({
 				changeOrigin: true,
 				ws: true,
 				configure: devProxy
-			}
+			},
+			'/mcp': { target: BACKEND, changeOrigin: true, configure: devProxy }
 		}
 	}
 });

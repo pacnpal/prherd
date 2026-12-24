@@ -11,7 +11,8 @@ export const sections: { label: string; items: Link[] }[] = [
 	{ label: 'Instance', items: [
 		{ label: 'Merging', href: '/instance/merging' },
 		{ label: 'Notifications', href: '/instance/notifications' },
-		{ label: 'GitHub accounts', href: '/instance/account' }
+		{ label: 'GitHub accounts', href: '/instance/account' },
+		{ label: 'MCP server', href: '/instance/mcp' }
 	] }
 ];
 export const reference: Link[] = [{ label: 'Help', href: '/help' }, { label: 'About', href: '/about' }];
